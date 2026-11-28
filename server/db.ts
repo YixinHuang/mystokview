@@ -100,34 +100,10 @@ CREATE TABLE IF NOT EXISTS wind_news_snapshots (
   PRIMARY KEY (code, date)
 );
 
-CREATE TABLE IF NOT EXISTS wind_consensus_snapshots (
-  code TEXT NOT NULL,
-  date TEXT NOT NULL,                 -- 快照日期（抓取当日）
-  payload TEXT NOT NULL,              -- JSON: WindConsensusData（万得 MCP 机构一致预期）
-  created_at TEXT DEFAULT (datetime('now', 'localtime')),
-  PRIMARY KEY (code, date)
-);
-
-CREATE TABLE IF NOT EXISTS wind_risk_snapshots (
-  code TEXT NOT NULL,
-  date TEXT NOT NULL,                 -- 快照日期（抓取当日）
-  payload TEXT NOT NULL,              -- JSON: { tables }（万得 MCP 风险指标表）
-  created_at TEXT DEFAULT (datetime('now', 'localtime')),
-  PRIMARY KEY (code, date)
-);
-
 CREATE TABLE IF NOT EXISTS wind_events_snapshots (
   code TEXT NOT NULL,
   date TEXT NOT NULL,                 -- 快照日期（抓取当日）
   payload TEXT NOT NULL,              -- JSON: { tables }（万得 MCP 公司事件表）
-  created_at TEXT DEFAULT (datetime('now', 'localtime')),
-  PRIMARY KEY (code, date)
-);
-
-CREATE TABLE IF NOT EXISTS wind_moneyflow_snapshots (
-  code TEXT NOT NULL,
-  date TEXT NOT NULL,                 -- 快照日期（抓取当日）
-  payload TEXT NOT NULL,              -- JSON: WindMoneyFlowData（万得 MCP 资金面数据）
   created_at TEXT DEFAULT (datetime('now', 'localtime')),
   PRIMARY KEY (code, date)
 );
@@ -148,14 +124,6 @@ CREATE TABLE IF NOT EXISTS wind_updates_snapshots (
   PRIMARY KEY (code, date)
 );
 
-CREATE TABLE IF NOT EXISTS wind_technical_snapshots (
-  code TEXT NOT NULL,
-  date TEXT NOT NULL,                 -- 快照日期（抓取当日）
-  payload TEXT NOT NULL,              -- JSON: stock_get_technical_analysis 返回
-  created_at TEXT DEFAULT (datetime('now', 'localtime')),
-  PRIMARY KEY (code, date)
-);
-
 CREATE TABLE IF NOT EXISTS wind_profile_snapshots (
   code TEXT NOT NULL,
   date TEXT NOT NULL,                 -- 快照日期（抓取当日）
@@ -164,6 +132,71 @@ CREATE TABLE IF NOT EXISTS wind_profile_snapshots (
   PRIMARY KEY (code, date)
 );
 `);
+
+// Wind 研究类快照独立库：与持仓主库 portfolio.db 分离
+export const windDb = new Database(path.join(DATA_DIR, "winddata.db"));
+windDb.pragma("journal_mode = WAL");
+
+windDb.exec(`
+CREATE TABLE IF NOT EXISTS wind_technical_snapshots (
+  code TEXT NOT NULL,
+  date TEXT NOT NULL,                 -- 快照日期（抓取当日）
+  payload TEXT NOT NULL,              -- JSON: stock_get_technical_analysis 返回
+  created_at TEXT DEFAULT (datetime('now', 'localtime')),
+  PRIMARY KEY (code, date)
+);
+
+CREATE TABLE IF NOT EXISTS wind_consensus_snapshots (
+  code TEXT NOT NULL,
+  date TEXT NOT NULL,                 -- 快照日期（抓取当日）
+  payload TEXT NOT NULL,              -- JSON: WindConsensusData（万得 MCP 机构一致预期）
+  created_at TEXT DEFAULT (datetime('now', 'localtime')),
+  PRIMARY KEY (code, date)
+);
+
+CREATE TABLE IF NOT EXISTS wind_risk_snapshots (
+  code TEXT NOT NULL,
+  date TEXT NOT NULL,                 -- 快照日期（抓取当日）
+  payload TEXT NOT NULL,              -- JSON: { tables }（万得 MCP 风险指标表）
+  created_at TEXT DEFAULT (datetime('now', 'localtime')),
+  PRIMARY KEY (code, date)
+);
+
+CREATE TABLE IF NOT EXISTS wind_moneyflow_snapshots (
+  code TEXT NOT NULL,
+  date TEXT NOT NULL,                 -- 快照日期（抓取当日）
+  payload TEXT NOT NULL,              -- JSON: WindMoneyFlowData（万得 MCP 资金面数据）
+  created_at TEXT DEFAULT (datetime('now', 'localtime')),
+  PRIMARY KEY (code, date)
+);
+`);
+
+// 旧库数据迁移：portfolio.db 中这 4 张表的历史数据搬到 winddata.db（幂等，同主键行跳过，旧表保留不删）
+const WIND_DATA_TABLES = [
+  "wind_technical_snapshots",
+  "wind_consensus_snapshots",
+  "wind_risk_snapshots",
+  "wind_moneyflow_snapshots",
+] as const;
+for (const table of WIND_DATA_TABLES) {
+  const exists = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
+  if (!exists) continue;
+  const rows = db.prepare(`SELECT code, date, payload, created_at FROM ${table}`).all() as Array<{
+    code: string;
+    date: string;
+    payload: string;
+    created_at: string;
+  }>;
+  if (rows.length === 0) continue;
+  const ins = windDb.prepare(
+    `INSERT OR IGNORE INTO ${table} (code, date, payload, created_at) VALUES (?, ?, ?, ?)`
+  );
+  let migrated = 0;
+  windDb.transaction(() => {
+    for (const r of rows) migrated += ins.run(r.code, r.date, r.payload, r.created_at).changes;
+  })();
+  if (migrated > 0) console.log(`[db] 已迁移 ${table} 的 ${migrated} 行历史数据到 winddata.db`);
+}
 
 export interface HoldingRow {
   id: number;
@@ -298,21 +331,22 @@ export const chatRepo = {
   },
 };
 
-/** 按（代码, 日期）合并写 JSON 快照的通用仓库工厂，各功能一张表 */
+/** 按（代码, 日期）合并写 JSON 快照的通用仓库工厂，各功能一张表；conn 指定目标库（默认主库 portfolio.db） */
 function makeSnapshotRepo(
   table: string,
-  mergePayload?: (prev: any, next: any) => any
+  mergePayload?: (prev: any, next: any) => any,
+  conn: Database.Database = db
 ) {
   return {
     upsertMany(items: Array<{ code: string; date: string; payload: unknown }>) {
-      const getStmt = db.prepare(`SELECT payload FROM ${table} WHERE code = ? AND date = ?`);
-      const stmt = db.prepare(`
+      const getStmt = conn.prepare(`SELECT payload FROM ${table} WHERE code = ? AND date = ?`);
+      const stmt = conn.prepare(`
         INSERT INTO ${table} (code, date, payload) VALUES (@code, @date, @payload)
         ON CONFLICT(code, date) DO UPDATE SET
           payload = excluded.payload,
           created_at = excluded.created_at
       `);
-      const tx = db.transaction((rows: typeof items) => {
+      const tx = conn.transaction((rows: typeof items) => {
         for (const r of rows) {
           let payload = r.payload;
           // 合并写：限流等导致的残缺抓取（null/空数组）保留旧快照对应字段，数据只增不减
@@ -342,7 +376,7 @@ function makeSnapshotRepo(
     },
     /** 取某日期全部代码的快照，返回 code → payload 映射 */
     getByDate(date: string): Map<string, any> {
-      const rows = db.prepare(`SELECT code, payload FROM ${table} WHERE date = ?`).all(date) as Array<{
+      const rows = conn.prepare(`SELECT code, payload FROM ${table} WHERE date = ?`).all(date) as Array<{
         code: string;
         payload: string;
       }>;
@@ -358,7 +392,7 @@ function makeSnapshotRepo(
     },
     /** 已有快照的日期列表（降序） */
     listDates(): string[] {
-      const rows = db.prepare(`SELECT DISTINCT date FROM ${table} ORDER BY date DESC`).all() as Array<{
+      const rows = conn.prepare(`SELECT DISTINCT date FROM ${table} ORDER BY date DESC`).all() as Array<{
         date: string;
       }>;
       return rows.map((r) => r.date);
@@ -376,7 +410,7 @@ export const reportsSnapshotRepo = makeSnapshotRepo("reports_snapshots");
 export const fundFlowSnapshotRepo = makeSnapshotRepo("fund_flow_snapshots");
 export const blockMarginSnapshotRepo = makeSnapshotRepo("block_margin_snapshots");
 export const windNewsSnapshotRepo = makeSnapshotRepo("wind_news_snapshots");
-export const windConsensusSnapshotRepo = makeSnapshotRepo("wind_consensus_snapshots");
+export const windConsensusSnapshotRepo = makeSnapshotRepo("wind_consensus_snapshots", undefined, windDb);
 // tables 按分类合并：每次抓取补充/更新对应分类，缺失分类保留旧值（NL 工具返回有波动，避免互相覆盖）
 export const windRiskSnapshotRepo = makeSnapshotRepo("wind_risk_snapshots", (prev, next) => {
   const prevTables = Array.isArray(prev.tables) ? prev.tables : [];
@@ -389,7 +423,7 @@ export const windRiskSnapshotRepo = makeSnapshotRepo("wind_risk_snapshots", (pre
   }
   // 基于 next（通用合并结果）展开而非 prev，否则新增键（如 payload.error）会被丢弃
   return { ...next, tables: merged };
-});
+}, windDb);
 // 事件表同样按分类合并累积
 export const windEventsSnapshotRepo = makeSnapshotRepo("wind_events_snapshots", (prev, next) => {
   const prevTables = Array.isArray(prev.tables) ? prev.tables : [];
@@ -403,7 +437,7 @@ export const windEventsSnapshotRepo = makeSnapshotRepo("wind_events_snapshots", 
   // 基于 next（通用合并结果）展开而非 prev，否则新增键（如 payload.error）会被丢弃
   return { ...next, tables: merged };
 });
-export const windMoneyFlowSnapshotRepo = makeSnapshotRepo("wind_moneyflow_snapshots");
+export const windMoneyFlowSnapshotRepo = makeSnapshotRepo("wind_moneyflow_snapshots", undefined, windDb);
 export const windValuationSnapshotRepo = makeSnapshotRepo("wind_valuation_snapshots");
 export const windUpdatesSnapshotRepo = makeSnapshotRepo("wind_updates_snapshots");
 export const windTechnicalSnapshotRepo = makeSnapshotRepo("wind_technical_snapshots", (prev, next) => {
@@ -414,5 +448,5 @@ export const windTechnicalSnapshotRepo = makeSnapshotRepo("wind_technical_snapsh
     zj["乖离率与心理线"] = oldBlock;
   }
   return next;
-});
+}, windDb);
 export const windProfileSnapshotRepo = makeSnapshotRepo("wind_profile_snapshots");

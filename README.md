@@ -18,7 +18,7 @@
 |---|---|
 | 前端 | React 18 + TypeScript + Vite + TDesign React |
 | 后端 | Node.js + Express 4 + TypeScript（`tsx` 直接运行 TS） |
-| 数据库 | better-sqlite3（本地文件 `data/portfolio.db`，WAL 模式） |
+| 数据库 | better-sqlite3（本地文件 `data/portfolio.db` 持仓主库 + `data/winddata.db` Wind 研究快照库，均 WAL 模式） |
 | AI | `@tencent-ai/agent-sdk`（内置 CodeBuddy CLI） |
 | 行情 | 外部 CLI `westock`（需单独安装并扫码授权） |
 
@@ -150,7 +150,7 @@ mystokview/
 
 ## 数据说明
 
-- 数据库文件位于 `data/portfolio.db`（已被 `.gitignore` 忽略，含个人持仓，请勿提交）。
+- 数据库文件位于 `data/portfolio.db`（持仓主库）与 `data/winddata.db`（Wind 研究快照库，存放 wind_technical / wind_consensus / wind_risk / wind_moneyflow 四张快照表，启动时自动从旧库迁移历史数据），均已被 `.gitignore` 忽略，含个人持仓，请勿提交。
 - 首次启动会自动写入 7 只示例持仓（见 `server/db.ts` 的 `SEED_HOLDINGS`）。正式使用前可在页面删除或替换。
 
 ---
