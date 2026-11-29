@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Table, Progress, Tag, Button, Input, Space, Popconfirm, MessagePlugin } from "tdesign-react";
 import { DeleteIcon } from "tdesign-icons-react";
 import type { Holding, Summary } from "../types";
@@ -225,12 +225,18 @@ export default function HoldingsTable({ holdings, summary, onPatch, onRemove }: 
 
   const quoteTime = holdings.find((h) => h.quote_time)?.quote_time;
 
+  // 按市值降序展示；行情缺失时 market_value 为 null，排到最后
+  const sorted = useMemo(
+    () => [...holdings].sort((a, b) => (b.market_value ?? -Infinity) - (a.market_value ?? -Infinity)),
+    [holdings]
+  );
+
   return (
     <div>
       <Table
         rowKey="code"
         size="small"
-        data={holdings}
+        data={sorted}
         columns={columns as any}
         bordered
         hover
