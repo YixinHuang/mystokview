@@ -108,6 +108,9 @@ npm run setup          # 等价于 bash scripts/check-prereqs.sh
 |---|---|---|
 | `PORT` | `3001` | 后端服务端口（前端 Vite 已代理 `/api` 到该端口） |
 | `CODEBUDDY_API_KEY` | 空 | 可选。AI 持仓管家的鉴权方式之一；也可改用 `npx codebuddy login` 浏览器登录（推荐，无需填 Key） |
+| `LLM_API_URL` | 空 | 智能分析引擎的 OpenAI 兼容 `chat/completions` 接口地址（完整地址或以 `/v1` 结尾的 base 地址均可，兼容旧拼写 `LLM_API_ULR`） |
+| `LLM_API_KEY` | 空 | 智能分析引擎的接口密钥 |
+| `LLM_MODEL_ID` | 空 | 智能分析引擎的模型 ID（如 `glm-4.7` / `deepseek-chat`） |
 
 ---
 
@@ -123,6 +126,20 @@ npx codebuddy login     # 浏览器登录（推荐）
 ```
 
 为规避 CodeBuddy CLI 默认监听端口 `58145` 与 WorkBuddy 桌面端的冲突，应用会为每次对话**动态分配空闲端口**。若 Agent 调用失败且提示未登录，请按页面 / 控制台指引完成 `npx codebuddy login`。
+
+---
+
+## AI 智能分析
+
+「智能分析」是独立于 CodeBuddy 的第二个 AI 功能，功能上**完整覆盖持仓管家**（持仓查改增删、行情查询），并叠加多维研究数据分析。后端 `server/myagent.ts` 直连 OpenAI 兼容的 `chat/completions` 接口（`.env` 配置 `LLM_API_URL` / `LLM_API_KEY` / `LLM_MODEL_ID`），自研「模型 ↔ 工具」循环——模型通过 `http_request` 工具（GET/POST/PATCH/DELETE）调用本应用 API：持仓的查改增删、行情、技术面、资金面、一致预期、新闻研报、Wind 快照等，最多 15 轮工具调用。
+
+与持仓管家的差异：
+
+- 不依赖 CodeBuddy CLI 与 `@tencent-ai/agent-sdk`，只需一个 OpenAI 兼容接口的 Key；
+- 叠加研究数据：技术面 / 资金面 / 一致预期 / 新闻研报 / Wind 快照均可作为分析依据（支持 `?date=` 回看历史快照）；
+- 流式输出：LLM 的文本增量实时经 SSE 转发到页面；
+- 历史对话按日期回看：与 Wind 快照页同款交互（右上日期选择、左上「历史快照」日期标签、最近日期优先展示），历史视图只读，「今日对话」按钮回到当天；
+- 工具仅限本应用 API（path 必须以 / 开头），会话历史共用 `chat_messages` 表（含 `chatdate` 对话日期列），按 `sessionId = analyzer` 隔离。
 
 ---
 
@@ -159,6 +176,7 @@ mystokview/
 
 - **行情总显示"缓存 / 来自缓存"？** —— `westock` 未安装或未授权，按上文"westock 安装与授权"完成扫码登录。
 - **AI 管家回复失败 / 提示未登录？** —— CodeBuddy CLI 尚未登录，终端执行 `npx codebuddy login`，或配置 `CODEBUDDY_API_KEY`。
+- **智能分析提示「尚未配置」/ 鉴权失败？** —— 检查 `.env` 中 `LLM_API_URL` / `LLM_API_KEY` / `LLM_MODEL_ID` 是否正确，修正后重启后端。
 - **端口冲突？** —— 后端默认 3001；CodeBuddy CLI 默认 58145 已由应用动态端口规避，若仍冲突可在 `.env` 改 `PORT`。
 - **生产部署后前端空白？** —— 需先 `npm run build` 生成 `dist/`，再用 `npm start` 启动（Express 会托管 `dist/`）。
 

@@ -481,4 +481,14 @@ export interface ChatMessage {
   role: "user" | "assistant";
   content: string;
   tools?: string[];
+  chatdate?: string;
+}
+
+/** 智能分析历史接口响应：按 chatdate 分组回看，读取逻辑与 Wind 快照页一致（最近日期优先） */
+export interface AnalyzerHistoryPayload {
+  sessionId: string;
+  date: string;
+  messages: ChatMessage[];
+  availableDates: string[];
+  isHistorical: boolean;
 }

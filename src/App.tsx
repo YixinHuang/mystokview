@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { Layout, Menu } from "tdesign-react";
-import { WalletIcon, ChatBubbleIcon, ArticleIcon, ChartAnalyticsIcon, FlagIcon, Flag1Icon, BookIcon, MoneyIcon, CurrencyExchangeIcon, ArrowLeftRight1Icon, CloudIcon, DashboardIcon, CalendarEventIcon, ChartBarIcon, NotificationIcon, ChartLineData1Icon, UserCircleIcon } from "tdesign-icons-react";
+import { WalletIcon, ChatBubbleIcon, ArticleIcon, ChartAnalyticsIcon, FlagIcon, Flag1Icon, BookIcon, MoneyIcon, CurrencyExchangeIcon, ArrowLeftRight1Icon, CloudIcon, DashboardIcon, CalendarEventIcon, ChartBarIcon, NotificationIcon, ChartLineData1Icon, UserCircleIcon, LightbulbIcon } from "tdesign-icons-react";
 import HoldingsPage from "./pages/HoldingsPage";
 import ChatPage from "./pages/ChatPage";
+import AnalyzerPage from "./pages/AnalyzerPage";
 import NewsPage from "./pages/NewsPage";
 import WindNewsPage from "./pages/WindNewsPage";
 import TechnicalPage from "./pages/TechnicalPage";
@@ -96,6 +97,9 @@ export default function App() {
           <Menu.MenuItem value="chat" icon={<ChatBubbleIcon />}>
             持仓管家
           </Menu.MenuItem>
+          <Menu.MenuItem value="analyzer" icon={<LightbulbIcon />}>
+            智能分析
+          </Menu.MenuItem>
         </Menu>
       </Aside>
       <Layout>
@@ -183,6 +187,11 @@ export default function App() {
           {visited.has("chat") && (
             <div style={{ display: page === "chat" ? "block" : "none", height: "100%" }}>
               <ChatPage />
+            </div>
+          )}
+          {visited.has("analyzer") && (
+            <div style={{ display: page === "analyzer" ? "block" : "none", height: "100%" }}>
+              <AnalyzerPage />
             </div>
           )}
         </Content>

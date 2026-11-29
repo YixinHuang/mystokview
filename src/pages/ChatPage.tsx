@@ -21,12 +21,13 @@ export default function ChatPage() {
   useEffect(() => {
     fetch(`/api/chat/history?sessionId=${SESSION_ID}`)
       .then((r) => r.json())
-      .then((rows: Array<{ role: string; content: string; tools?: string[] }>) =>
+      .then((rows: Array<{ role: string; content: string; tools?: string[]; chatdate?: string }>) =>
         setMessages(
           rows.map((r) => ({
             role: r.role as "user" | "assistant",
             content: r.content,
             tools: Array.isArray(r.tools) ? r.tools : undefined,
+            chatdate: r.chatdate,
           }))
         )
       )
@@ -152,11 +153,18 @@ export default function ChatPage() {
                 <div className={m.role === "user" ? "chat-bubble-user" : "chat-bubble-assistant"}>
                   {m.content || (streaming && i === messages.length - 1 ? "正在思考…" : "")}
                 </div>
-                {m.tools && m.tools.length > 0 && (
-                  <div style={{ marginTop: 4 }}>
-                    <Tag size="small" variant="outline" theme="default">
-                      工具调用：{m.tools.join("、")}
-                    </Tag>
+                {(m.chatdate || (m.tools && m.tools.length > 0)) && (
+                  <div style={{ marginTop: 4, display: "flex", gap: 4, alignItems: "center" }}>
+                    {m.chatdate && (
+                      <Tag size="small" variant="outline" theme="default">
+                        {m.chatdate}
+                      </Tag>
+                    )}
+                    {m.tools && m.tools.length > 0 && (
+                      <Tag size="small" variant="outline" theme="default">
+                        工具调用：{m.tools.join("、")}
+                      </Tag>
+                    )}
                   </div>
                 )}
               </div>

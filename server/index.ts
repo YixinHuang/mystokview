@@ -1,5 +1,5 @@
 import "dotenv/config";
-import express from "express";
+import express, { type Request, type Response } from "express";
 import cors from "cors";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -25,11 +25,13 @@ import {
   windProfileSnapshotRepo,
   type SnapshotRepo,
   type HoldingRow,
+  localDate,
 } from "./db.js";
 import { fetchQuotes, checkAuth, isWestockInstalled, searchCode, fetchNews, fetchNewsDetail, fetchTechnical, fetchConsensus, fetchReports, fetchReportDetail, fetchFundFlow, fetchBlockMargin, type Quote } from "./market.js";
 import { WindMCPClient, fetchWindNews, fetchWindConsensus, fetchWindRisk, fetchWindEvents, fetchWindMoneyFlow, fetchWindToolData, fetchWindBiasPsy, loadWindApiKey, WIND_MCP_ENDPOINT } from "./windMcp.js";
 import type { WindToolHoldingResult } from "./windMcp.js";
-import { runHousekeeperTurn } from "./agent.js";
+import { runHousekeeperTurn, type AgentStreamEvent } from "./agent.js";
+import { runAnalyzerTurn } from "./myagent.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1523,69 +1525,109 @@ windToolRoute("/api/wind-technical", windTechnicalSnapshotRepo, "stock_get_techn
 });
 windToolRoute("/api/wind-profile", windProfileSnapshotRepo, "stock_get_company_profile");
 
-// ---------- 持仓管家对话（SSE） ----------
+// ---------- AI 对话（SSE） ----------
 
-app.post("/api/chat", async (req, res) => {
-  const { sessionId = "default", message } = req.body ?? {};
-  // sessionId 非字符串时 better-sqlite3 绑定会抛同步异常，async 路由不被
-  // Express 4 捕获 → unhandledRejection 直接杀死进程，必须先校验
-  if (typeof sessionId !== "string") {
-    return res.status(400).json({ error: "sessionId 必须为字符串" });
-  }
-  if (!message || typeof message !== "string") {
-    return res.status(400).json({ error: "message 必填" });
-  }
-  const sid = sessionId.trim().slice(0, 200) || "default";
-
-  try {
-    res.writeHead(200, {
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache",
-      Connection: "keep-alive",
-      "X-Accel-Buffering": "no",
-    });
-    const send = (data: unknown) => res.write(`data: ${JSON.stringify(data)}\n\n`);
-    // 客户端断开即中断生成循环（CodeBuddy 最多 15 轮工具调用，不为已断开的连接继续跑）。
-    // 注意不能用 req.on("close")——现代 Node 里它在请求体读完时即触发（并非连接断开），
-    // 会把 clientGone 立即置真导致 SSE 一个事件都发不出；res 的 close 配合 writableEnded 才是断开判定
-    let clientGone = false;
-    res.on("close", () => { if (!res.writableEnded) clientGone = true; });
-    res.on("error", () => { clientGone = true; });
-
-    const history = chatRepo.history(sid);
-    chatRepo.add(sid, "user", message);
-
-  let assistantText = "";
-  const toolNames: string[] = [];
-  try {
-    for await (const ev of runHousekeeperTurn(message, history)) {
-      if (clientGone) break;
-      if (ev.type === "text" && ev.text) assistantText += ev.text + "\n";
-      if (ev.type === "tool" && ev.toolName) toolNames.push(ev.toolName);
-      send(ev);
-      if (ev.type === "done" || ev.type === "error") break;
+// 持仓管家（CodeBuddy 引擎）与智能分析（自研 LLM 引擎）共用同一套 SSE 对话管道：
+// 校验 → SSE 头 → 读历史并落库用户消息 → 逐事件转发 → 落库 assistant 消息
+function chatSseRoute(
+  path: string,
+  runner: (message: string, history: Array<{ role: string; content: string }>) => AsyncIterable<AgentStreamEvent>,
+  // text 事件的拼接语义：CodeBuddy 产出块级段落（事件间补换行）；自研引擎产出 token 级增量（换行已含在增量里，原样拼接）
+  textSep = "\n",
+  // 自定义 history 处理器（智能分析按日期回看，见 analyzerHistory）；缺省为最近 50 条
+  historyHandler?: (req: Request, res: Response) => void
+) {
+  app.post(path, async (req, res) => {
+    const { sessionId = "default", message } = req.body ?? {};
+    // sessionId 非字符串时 better-sqlite3 绑定会抛同步异常，async 路由不被
+    // Express 4 捕获 → unhandledRejection 直接杀死进程，必须先校验
+    if (typeof sessionId !== "string") {
+      return res.status(400).json({ error: "sessionId 必须为字符串" });
     }
-  } catch (e: any) {
-    send({ type: "error", error: String(e?.message ?? e) });
-  }
-  if (assistantText.trim() || toolNames.length > 0) {
-    chatRepo.add(sid, "assistant", assistantText.trim(), toolNames);
-  }
-  res.end();
-  } catch (e: any) {
-    // SSE 响应头已发出时只能断流收尾；否则回 500
-    if (res.headersSent) {
+    if (!message || typeof message !== "string") {
+      return res.status(400).json({ error: "message 必填" });
+    }
+    const sid = sessionId.trim().slice(0, 200) || "default";
+
+    try {
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive",
+        "X-Accel-Buffering": "no",
+      });
+      const send = (data: unknown) => res.write(`data: ${JSON.stringify(data)}\n\n`);
+      // 客户端断开即中断生成循环（引擎最多 15 轮工具调用，不为已断开的连接继续跑）。
+      // 注意不能用 req.on("close")——现代 Node 里它在请求体读完时即触发（并非连接断开），
+      // 会把 clientGone 立即置真导致 SSE 一个事件都发不出；res 的 close 配合 writableEnded 才是断开判定
+      let clientGone = false;
+      res.on("close", () => { if (!res.writableEnded) clientGone = true; });
+      res.on("error", () => { clientGone = true; });
+
+      const history = chatRepo.history(sid);
+      chatRepo.add(sid, "user", message);
+
+      let assistantText = "";
+      const toolNames: string[] = [];
+      try {
+        for await (const ev of runner(message, history)) {
+          if (clientGone) break;
+          if (ev.type === "text" && ev.text) assistantText += ev.text + textSep;
+          if (ev.type === "tool" && ev.toolName) toolNames.push(ev.toolName);
+          send(ev);
+          if (ev.type === "done" || ev.type === "error") break;
+        }
+      } catch (e: any) {
+        send({ type: "error", error: String(e?.message ?? e) });
+      }
+      if (assistantText.trim() || toolNames.length > 0) {
+        chatRepo.add(sid, "assistant", assistantText.trim(), toolNames);
+      }
       res.end();
-    } else {
-      res.status(500).json({ error: String(e?.message ?? e) });
+    } catch (e: any) {
+      // SSE 响应头已发出时只能断流收尾；否则回 500
+      if (res.headersSent) {
+        res.end();
+      } else {
+        res.status(500).json({ error: String(e?.message ?? e) });
+      }
     }
-  }
-});
+  });
 
-app.get("/api/chat/history", (req, res) => {
-  const sessionId = String(req.query.sessionId ?? "default");
-  res.json(chatRepo.history(sessionId, 50));
-});
+  if (historyHandler) {
+    app.get(`${path}/history`, historyHandler);
+  } else {
+    app.get(`${path}/history`, (req, res) => {
+      const sessionId = String(req.query.sessionId ?? "default");
+      res.json(chatRepo.history(sessionId, 50));
+    });
+  }
+}
+
+// 智能分析历史：与 Wind 快照路由同款「最近日期优先」——无 date 参数时返回库里最近有对话
+// 一天的消息（哪怕那是历史日期），带 date 返回该日对话；availableDates 供页面「历史快照」按钮展示
+function analyzerHistory(req: Request, res: Response) {
+  const sessionId = String(req.query.sessionId ?? "analyzer");
+  const sid = sessionId.trim().slice(0, 200) || "analyzer";
+  const queryDate = String(req.query.date ?? "").trim();
+  const availableDates = chatRepo.listDates(sid);
+  const today = localDate();
+  const date = SNAP_DATE_RE.test(queryDate)
+    ? queryDate
+    : availableDates[0] ?? today; // 最近日期优先：库里没有对话时落到今天（新对话视图）
+  res.json({
+    sessionId: sid,
+    date,
+    messages: chatRepo.historyByDate(sid, date),
+    availableDates,
+    isHistorical: date !== today,
+  });
+}
+
+chatSseRoute("/api/chat", runHousekeeperTurn);
+// 智能分析：独立 LLM 引擎（server/myagent.ts，OpenAI 兼容接口），与 CodeBuddy CLI 无关；
+// 历史接口按 chatdate 分组回看，读取逻辑与 Wind 一致预期等快照页一致
+chatSseRoute("/api/analyze", runAnalyzerTurn, "", analyzerHistory);
 
 // 生产模式：托管前端构建产物
 const distDir = path.join(__dirname, "..", "dist");

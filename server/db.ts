@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS chat_messages (
   role TEXT NOT NULL,                 -- user | assistant
   content TEXT NOT NULL,
   tools TEXT,                         -- assistant 消息的工具调用名列表（JSON 数组），历史恢复用
+  chatdate TEXT DEFAULT (date('now', 'localtime')),  -- 对话日期 YYYY-MM-DD（存储当日）
   created_at TEXT DEFAULT (datetime('now', 'localtime'))
 );
 
@@ -300,34 +301,66 @@ export const quoteCacheRepo = {
   },
 };
 
-// 旧库迁移：chat_messages 补 tools 列；仅忽略「列已存在」，其余错误（如库锁）照常抛出
+// 旧库迁移：chat_messages 补 tools / chatdate 列；仅忽略「列已存在」，其余错误（如库锁）照常抛出。
+// 注意 ADD COLUMN 不能带函数默认值（SQLite 限制），旧数据的 chatdate 由下方回填补齐
 try {
   db.exec("ALTER TABLE chat_messages ADD COLUMN tools TEXT DEFAULT NULL");
 } catch (e: any) {
   if (!/duplicate column/i.test(String(e?.message ?? e))) throw e;
 }
+try {
+  db.exec("ALTER TABLE chat_messages ADD COLUMN chatdate TEXT");
+} catch (e: any) {
+  if (!/duplicate column/i.test(String(e?.message ?? e))) throw e;
+}
+// 回填：历史消息的 chatdate 取 created_at 的日期部分（幂等，仅补 NULL 行）
+db.exec("UPDATE chat_messages SET chatdate = substr(created_at, 1, 10) WHERE chatdate IS NULL");
+
+export function localDate(): string {
+  const d = new Date();
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+type ChatRow = { role: string; content: string; tools: string | null; chatdate: string | null };
+type ChatMsg = { role: string; content: string; tools?: string[]; chatdate?: string };
+
+function toChatMsg(r: ChatRow): ChatMsg {
+  let tools: string[] | undefined;
+  if (r.tools) {
+    try {
+      const parsed = JSON.parse(r.tools);
+      if (Array.isArray(parsed)) tools = parsed;
+    } catch {
+      /* 历史数据损坏时忽略 tools */
+    }
+  }
+  return { role: r.role, content: r.content, tools, chatdate: r.chatdate ?? undefined };
+}
 
 export const chatRepo = {
   add(sessionId: string, role: "user" | "assistant", content: string, tools?: string[]) {
-    db.prepare("INSERT INTO chat_messages (session_id, role, content, tools) VALUES (?, ?, ?, ?)")
-      .run(sessionId, role, content, tools && tools.length > 0 ? JSON.stringify(tools) : null);
+    db.prepare("INSERT INTO chat_messages (session_id, role, content, tools, chatdate) VALUES (?, ?, ?, ?, ?)")
+      .run(sessionId, role, content, tools && tools.length > 0 ? JSON.stringify(tools) : null, localDate());
   },
-  history(sessionId: string, limit = 20): Array<{ role: string; content: string; tools?: string[] }> {
+  history(sessionId: string, limit = 20): ChatMsg[] {
     const rows = db.prepare(
-      "SELECT role, content, tools FROM chat_messages WHERE session_id = ? ORDER BY id DESC LIMIT ?"
-    ).all(sessionId, limit) as Array<{ role: string; content: string; tools: string | null }>;
-    return rows.reverse().map((r) => {
-      let tools: string[] | undefined;
-      if (r.tools) {
-        try {
-          const parsed = JSON.parse(r.tools);
-          if (Array.isArray(parsed)) tools = parsed;
-        } catch {
-          /* 历史数据损坏时忽略 tools */
-        }
-      }
-      return { role: r.role, content: r.content, tools };
-    });
+      "SELECT role, content, tools, chatdate FROM chat_messages WHERE session_id = ? ORDER BY id DESC LIMIT ?"
+    ).all(sessionId, limit) as ChatRow[];
+    return rows.reverse().map(toChatMsg);
+  },
+  // 某一天的会话消息（正序），智能分析按日期回看历史对话用
+  historyByDate(sessionId: string, date: string, limit = 500): ChatMsg[] {
+    const rows = db.prepare(
+      "SELECT role, content, tools, chatdate FROM chat_messages WHERE session_id = ? AND chatdate = ? ORDER BY id ASC LIMIT ?"
+    ).all(sessionId, date, limit) as ChatRow[];
+    return rows.map(toChatMsg);
+  },
+  // 会话有消息的日期列表（降序），前端「历史快照」日期按钮用
+  listDates(sessionId: string): string[] {
+    return (db.prepare(
+      "SELECT DISTINCT chatdate AS d FROM chat_messages WHERE session_id = ? AND chatdate IS NOT NULL ORDER BY d DESC"
+    ).all(sessionId) as Array<{ d: string }>).map((r) => r.d);
   },
 };
 
