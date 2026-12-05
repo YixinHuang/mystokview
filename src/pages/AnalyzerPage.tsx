@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Button, Card, Input, Tag, MessagePlugin, Space } from "tdesign-react";
 import { RefreshIcon, SendIcon } from "tdesign-icons-react";
 import { SnapshotDatePicker, SnapshotDateTags } from "../components/snapshot";
+import MarkdownView from "../components/MarkdownView";
 import type { AnalyzerHistoryPayload, ChatMessage } from "../types";
 
 const SESSION_ID = "analyzer";
@@ -90,6 +91,21 @@ export default function AnalyzerPage() {
       clearTimeout(idleTimer);
       idleTimer = setTimeout(() => ctrl.abort(), 180_000); // 180s 无新数据视为后端挂起
     };
+    // Markdown 渲染需整篇重新解析（长回复单次约 20ms），增量先累积、定时合并后再写入 state
+    let pending = "";
+    let flushTimer: ReturnType<typeof setTimeout> | undefined;
+    const flush = () => {
+      clearTimeout(flushTimer);
+      flushTimer = undefined;
+      if (!pending) return;
+      const delta = pending;
+      pending = "";
+      patchLastAssistant((m) => ({ ...m, content: m.content + delta }));
+    };
+    const queueText = (text: string) => {
+      pending += text;
+      flushTimer ??= setTimeout(flush, 100);
+    };
     try {
       armIdle();
       const resp = await fetch("/api/analyze", {
@@ -120,10 +136,11 @@ export default function AnalyzerPage() {
           }
           if (ev.type === "text" && ev.text) {
             // token 级增量流，换行已含在增量里，原样拼接（区别于持仓管家的块级文本）
-            patchLastAssistant((m) => ({ ...m, content: m.content + ev.text }));
+            queueText(ev.text);
           } else if (ev.type === "tool" && ev.toolName) {
             patchLastAssistant((m) => ({ ...m, tools: [...(m.tools ?? []), ev.toolName] }));
           } else if (ev.type === "error") {
+            flush();
             patchLastAssistant((m) => ({
               ...m,
               content: m.content ? m.content + "\n\n" + ev.error : ev.error,
@@ -132,6 +149,7 @@ export default function AnalyzerPage() {
         }
       }
     } catch (e: any) {
+      flush();
       if (ctrl.signal.aborted) {
         MessagePlugin.error("响应超时，已中止本次分析");
         patchLastAssistant((m) => ({ ...m, content: m.content || "（响应超时，请重试）" }));
@@ -140,6 +158,7 @@ export default function AnalyzerPage() {
         patchLastAssistant((m) => ({ ...m, content: m.content || "（连接失败，请检查后端服务）" }));
       }
     } finally {
+      flush();
       clearTimeout(idleTimer);
       setStreaming(false);
       // 今日首条消息会新增日期，轻量刷新日期列表（不切换当前视图）
@@ -151,7 +170,8 @@ export default function AnalyzerPage() {
   };
 
   return (
-    <div style={{ maxWidth: 900, margin: "0 auto", height: "calc(100vh - 40px)", display: "flex", flexDirection: "column" }}>
+    // 上限 1000（宽于持仓管家的 900）：助手回复以宽表格为主，9 列持仓表不折行约需 870px
+    <div style={{ maxWidth: 1000, margin: "0 auto", height: "calc(100vh - 40px)", display: "flex", flexDirection: "column" }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
         <div>
           <h2 style={{ margin: 0 }}>智能分析</h2>
@@ -214,9 +234,16 @@ export default function AnalyzerPage() {
                   margin: "10px 0",
                 }}
               >
-                <div style={{ maxWidth: "78%" }}>
+                {/* 助手气泡占满整行：持仓等 9 列表格在 78% 宽度内放不下 */}
+                <div style={{ maxWidth: m.role === "user" ? "78%" : "100%" }}>
                   <div className={m.role === "user" ? "chat-bubble-user" : "chat-bubble-assistant"}>
-                    {m.content || (streaming && i === messages.length - 1 ? "正在分析…" : "")}
+                    {m.role === "user" ? (
+                      m.content
+                    ) : (
+                      <MarkdownView
+                        content={m.content || (streaming && i === messages.length - 1 ? "正在分析…" : "")}
+                      />
+                    )}
                   </div>
                   {m.tools && m.tools.length > 0 && (
                     <div style={{ marginTop: 4 }}>

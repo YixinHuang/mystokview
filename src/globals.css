@@ -38,6 +38,130 @@ body {
   word-break: break-word;
 }
 
+/* AI 回复的 Markdown 渲染（components/MarkdownView） */
+.markdown-body {
+  /* 覆盖气泡的 pre-wrap：换行交由 Markdown 处理，否则源码换行会与 <br> 叠加出空行 */
+  white-space: normal;
+  /* 覆盖气泡的 break-word：仅当超长 token（如 URL）放不下时才断开，且不撑大最小宽度（窄窗口下会把整页撑出横向滚动条） */
+  word-break: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.7;
+}
+.markdown-body > :first-child {
+  margin-top: 0;
+}
+.markdown-body > :last-child {
+  margin-bottom: 0;
+}
+.markdown-body p {
+  margin: 0 0 10px;
+}
+.markdown-body h1,
+.markdown-body h2,
+.markdown-body h3,
+.markdown-body h4,
+.markdown-body h5,
+.markdown-body h6 {
+  margin: 16px 0 8px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.markdown-body h1 {
+  font-size: 18px;
+}
+.markdown-body h2 {
+  font-size: 16px;
+}
+.markdown-body h3 {
+  font-size: 15px;
+}
+.markdown-body h4 {
+  font-size: 14px;
+}
+.markdown-body h5,
+.markdown-body h6 {
+  font-size: 13px;
+  color: var(--td-text-color-secondary);
+}
+.markdown-body ul,
+.markdown-body ol {
+  margin: 0 0 10px;
+  padding-left: 22px;
+}
+.markdown-body li {
+  margin: 4px 0;
+}
+/* 条目间带空行时每项会被包一层 p，去掉其外边距，条目间距统一由 li 控制 */
+.markdown-body li > p {
+  margin: 0;
+}
+.markdown-body blockquote {
+  margin: 0 0 10px;
+  padding: 4px 12px;
+  border-left: 3px solid var(--td-component-stroke);
+  color: var(--td-text-color-secondary);
+}
+.markdown-body blockquote > :last-child {
+  margin-bottom: 0;
+}
+.markdown-body hr {
+  margin: 12px 0;
+  border: 0;
+  border-top: 1px solid var(--td-component-stroke);
+}
+.markdown-body a {
+  color: var(--td-brand-color);
+}
+.markdown-body code {
+  padding: 2px 5px;
+  border-radius: var(--td-radius-small);
+  background: var(--td-bg-color-secondarycontainer);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+.markdown-body pre {
+  margin: 0 0 10px;
+  padding: 10px 12px;
+  border-radius: var(--td-radius-default);
+  background: var(--td-bg-color-secondarycontainer);
+  overflow-x: auto;
+}
+.markdown-body pre code {
+  padding: 0;
+  background: none;
+  font-size: 13px;
+}
+.markdown-table-wrap {
+  overflow-x: auto;
+  margin: 0 0 10px;
+  /* 表格最小宽度到此为止、不向祖先传递，窄窗口下只在容器内横向滚动 */
+  contain: inline-size;
+}
+.markdown-body table {
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.markdown-body th,
+.markdown-body td {
+  padding: 5px 10px;
+  border: 1px solid var(--td-component-stroke);
+  text-align: left;
+  vertical-align: top;
+  /* 单元格内单词不拆断：列宽不够时整表超出容器，由 .markdown-table-wrap 横向滚动 */
+  overflow-wrap: break-word;
+}
+.markdown-body th {
+  background: var(--td-bg-color-secondarycontainer);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.markdown-body td.nowrap {
+  white-space: nowrap;
+}
+.markdown-body tbody tr:nth-child(even) {
+  background: var(--td-bg-color-container-hover);
+}
+
 /* 新闻列表标题（点击弹窗查看详情） */
 .news-title-link {
   color: var(--td-brand-color);
