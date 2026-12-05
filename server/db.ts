@@ -271,6 +271,16 @@ export const holdingRepo = {
   },
 };
 
+export interface QuoteCacheRow {
+  code: string;
+  name: string | null;
+  price: number | null;
+  prev_close: number | null;
+  change_percent: number | null;
+  quote_time: string | null; // 行情日期（K 线最新一根的日期）
+  fetched_at: string | null; // 抓取时间 YYYY-MM-DD HH:MM:SS
+}
+
 export const quoteCacheRepo = {
   upsertMany(quotes: Array<{ code: string; name: string; price: number; prevClose: number; changePercent: number; time: string }>) {
     const stmt = db.prepare(`
@@ -298,6 +308,10 @@ export const quoteCacheRepo = {
       });
     }
     return map;
+  },
+  /** 单只股票的原始缓存行（含抓取时间）；表以 code 为主键，每只股票只保留最新一条 */
+  getRow(code: string): QuoteCacheRow | undefined {
+    return db.prepare("SELECT * FROM quote_cache WHERE code = ?").get(code) as QuoteCacheRow | undefined;
   },
 };
 
@@ -364,12 +378,23 @@ export const chatRepo = {
   },
 };
 
+type SnapshotRow = { date: string; payload: string };
+
 /** 按（代码, 日期）合并写 JSON 快照的通用仓库工厂，各功能一张表；conn 指定目标库（默认主库 portfolio.db） */
 function makeSnapshotRepo(
   table: string,
   mergePayload?: (prev: any, next: any) => any,
   conn: Database.Database = db
 ) {
+  // 单行读取的解析；损坏行视作无快照（与 getByDate 跳过损坏行一致）
+  const parseRow = (row: SnapshotRow | undefined) => {
+    if (!row) return null;
+    try {
+      return { date: row.date, payload: JSON.parse(row.payload) as unknown };
+    } catch {
+      return null;
+    }
+  };
   return {
     upsertMany(items: Array<{ code: string; date: string; payload: unknown }>) {
       const getStmt = conn.prepare(`SELECT payload FROM ${table} WHERE code = ? AND date = ?`);
@@ -422,6 +447,20 @@ function makeSnapshotRepo(
         }
       }
       return map;
+    },
+    /** 取某代码指定日期的快照 { date, payload }，无则 null */
+    getByCodeDate(code: string, date: string) {
+      const row = conn.prepare(`SELECT date, payload FROM ${table} WHERE code = ? AND date = ?`).get(code, date) as
+        | SnapshotRow
+        | undefined;
+      return parseRow(row);
+    },
+    /** 取某代码最近日期的快照 { date, payload }，无则 null */
+    getLatestByCode(code: string) {
+      const row = conn
+        .prepare(`SELECT date, payload FROM ${table} WHERE code = ? ORDER BY date DESC LIMIT 1`)
+        .get(code) as SnapshotRow | undefined;
+      return parseRow(row);
     },
     /** 已有快照的日期列表（降序） */
     listDates(): string[] {

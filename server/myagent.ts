@@ -54,6 +54,9 @@ export const ANALYZER_SYSTEM_PROMPT = `你是「智能分析」，内嵌在 MySt
 12. 最新新闻 / 研报：{"method":"GET","path":"/api/news"}、{"method":"GET","path":"/api/reports"}
 13. Wind 研究快照（读最近快照）：/api/wind-consensus、/api/wind-valuation、/api/wind-moneyflow、/api/wind-risk、/api/wind-events、/api/wind-news
     第 8~13 号接口均可加 {"query":{"date":"YYYY-MM-DD"}} 回看历史快照。
+14. 个股分析数据汇总（单只持仓在本地库的全部快照：行情缓存、Wind 技术分析、Wind 资金流向、估值、一致预期、风险指标、公司画像、事件、公司动态、新闻、研报、资金流向、大宗交易；只读本地库，不触发实时抓取）：
+    {"method":"GET","path":"/api/stock-analysis","query":{"code":"sh600519","date":"<见文末「当前交易日」>"}}
+    date 用文末「当前交易日」给出的日期；仅当用户明确指定了其他日期时才改用用户给的日期。
 
 ## 行为准则
 
@@ -64,6 +67,7 @@ export const ANALYZER_SYSTEM_PROMPT = `你是「智能分析」，内嵌在 MySt
 - 用户问行情：用 /api/quotes 查询后解读。
 - 授权引导：若 API 返回里 authRequired 为 true 或 stale 为 true，提醒用户行情当前来自缓存，引导用户在页面上方 banner 打开授权链接完成扫码授权；不要假装行情是实时的。
 - 分析取数：所有结论必须基于工具返回的真实数据，禁止编造行情或盈亏数字；需要多份数据时可连续调用工具；不带 date 的研究接口会实时抓取全部持仓，可能较慢，耐心等待结果即可。
+- 个股分析：分析单只个股时先调 /api/stock-analysis 取它的本地快照。返回分两组：exact 按所选日期精确匹配，latest 是各数据表在库中最近一次快照（日期可能早于所选日期）；每个分区带实际快照日期 date，汇报时以它为准；has_data 为 false 的分区按 hint 如实说明数据缺失，不要臆测，也不要拿其他日期的数据顶替。返回里行情缓存、技术面、资金面、估值、一致预期、风险指标、资金流向 7 张表的数据是完整的；公司画像、事件、公司动态、新闻、研报等表经过压缩（见 _note），带 clamped 或 truncated 标记的分区数据不完整，不要把其中的列表当作完整数量来陈述，需要更完整的数据再调对应专项接口。
 - 金额单位为元，保留两位小数；盈亏要带正负号与百分比；涨用「涨」、跌用「跌」描述。
 - 所有回答使用简体中文，简洁专业；分析结论先给观点，再列依据与主要风险；涉及操作建议时在末尾提示「分析仅供参考，不构成投资建议」。`;
 
@@ -98,12 +102,35 @@ const HTTP_REQUEST_TOOL = {
 };
 
 // 工具返回直接进模型上下文，超长截断防止撑爆 token
-const TOOL_RESULT_MAX_CHARS = 12000;
+const TOOL_RESULT_MAX_CHARS = 50000;
+// 个股分析响应 4~8 万字符，按通用上限从尾部截断会整表丢失，改为逐表处理：
+// STOCK_ANALYSIS_FULL_KEYS 里的表数据保证完整，其余表按下面三个参数压缩；
+// 压缩后总量仍超通用上限时逐级收紧可压缩表的单表上限，完整的表始终不动
+const STOCK_ANALYSIS_FULL_KEYS = new Set([
+  "quote_cache",
+  "wind_technical_snapshots",
+  "wind_moneyflow_snapshots",
+  "wind_valuation_snapshots",
+  "wind_consensus_snapshots",
+  "wind_risk_snapshots",
+  "fund_flow_snapshots",
+]);
+const SECTION_MAX_CHARS = 3000;
+const TEXT_MAX_CHARS = 200;
+const ARRAY_MAX_ITEMS = 20;
+// 收紧到该值仍放不下（完整的表本身已超限）就不再收紧，交给通用截断
+const MIN_SECTION_CHARS = 200;
+const STOCK_ANALYSIS_NOTE =
+  "供模型阅读做过处理：行情缓存、Wind技术分析、Wind资金流向、Wind估值、Wind一致预期、Wind风险指标、资金流向 7 张表的数据保持完整；" +
+  "公司画像、事件、公司动态、Wind新闻、我的新闻、大宗交易、我的研报 7 张表经过压缩（长文本只保留开头片段、数组最多保留前 20 项、单表过长时截断）。" +
+  "带 clamped 或 truncated 标记的分区数据不完整，不要把其中的列表当作完整数量来陈述，需要更完整的数据请调用对应专项接口";
 // 与持仓管家 maxTurns 一致：最多 15 轮工具调用，之后去掉工具强制收尾，防死循环
 const MAX_TOOL_ROUNDS = 15;
 const ALLOWED_METHODS = new Set(["GET", "POST", "PATCH", "DELETE"]);
 // 写方法才带 JSON 请求体（本应用 DELETE 无 body）
 const BODY_METHODS = new Set(["POST", "PATCH"]);
+const STOCK_ANALYSIS_PATH = "/api/stock-analysis";
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 interface ToolCall {
   id: string;
@@ -130,6 +157,111 @@ function normalizeToolCalls(raw: any): ToolCall[] {
       args: String(tc?.function?.arguments ?? ""),
     }))
     .filter((c) => c.name);
+}
+
+/** 当日交易日信息：个股分析的取数日期口径——当日为 A 股交易日取当日，否则取最近一个交易日 */
+interface TradeDayInfo {
+  today: string;
+  isTradingDay: boolean;
+  baseDate: string;
+  calendarOk: boolean; // false：交易日历接口不可用，按当日取数
+}
+
+function localDate(): string {
+  const d = new Date();
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+/** 向本应用 /api/trade-calendar 取交易日信息（该接口按日缓存）；取不到时按当日取数 */
+async function resolveTradeDay(): Promise<TradeDayInfo> {
+  const today = localDate();
+  const fallback: TradeDayInfo = { today, isTradingDay: true, baseDate: today, calendarOk: false };
+  try {
+    const resp = await fetch(`${API_BASE}/api/trade-calendar`, { signal: AbortSignal.timeout(5_000) });
+    if (!resp.ok) return fallback;
+    const j = await resp.json();
+    if (typeof j?.is_trading_day !== "boolean" || !DATE_RE.test(String(j?.date ?? "")) || !DATE_RE.test(String(j?.latest_trading_day ?? ""))) {
+      return fallback;
+    }
+    return { today: String(j.date), isTradingDay: j.is_trading_day, baseDate: String(j.latest_trading_day), calendarOk: true };
+  } catch {
+    return fallback;
+  }
+}
+
+/** 每轮对话追加到系统提示词末尾的动态信息：当前交易日与个股分析的取数日期（给出可直接照抄的调用示例） */
+function tradeDayPrompt(td: TradeDayInfo): string {
+  if (!td.calendarOk) {
+    return `\n\n## 当前交易日\n\n今日 ${td.today}（交易日历暂不可用，按当日取数）。`;
+  }
+  const todayLine = td.isTradingDay
+    ? `今日 ${td.today} 是 A 股交易日。`
+    : `今日 ${td.today} 不是 A 股交易日，最近一个 A 股交易日为 ${td.baseDate}。`;
+  const example = JSON.stringify({ method: "GET", path: STOCK_ANALYSIS_PATH, query: { code: "<证券代码>", date: td.baseDate } });
+  return `\n\n## 当前交易日\n\n${todayLine}个股分析照此调用（date 固定用 ${td.baseDate}）：\n${example}`;
+}
+
+/** 个股分析接口的日期口径：未传 date、或把非交易日的今天当成 date 时，改为规则日期（当日 / 最近一个交易日）。
+ * 模型偶尔把查询串直接拼在 path 里，两种写法一并处理 */
+function withTradeDayDate(
+  path: string,
+  query: Record<string, unknown> | undefined,
+  td: TradeDayInfo
+): { path: string; query: Record<string, unknown> } {
+  const [basePath, search = ""] = path.split("?");
+  if (basePath.replace(/\/+$/, "") !== STOCK_ANALYSIS_PATH) return { path, query: query ?? {} };
+  const params = new URLSearchParams(search);
+  for (const [k, v] of Object.entries(query ?? {})) params.set(k, String(v));
+  const date = params.get("date");
+  if (!date || (date === td.today && !td.isTradingDay)) params.set("date", td.baseDate);
+  return { path: basePath, query: Object.fromEntries(params) };
+}
+
+/** 递归精简：长文本截取片段、数组只留前若干项，结构保持为合法 JSON；changed 表示内容是否被改动过 */
+function clampForModel(v: unknown): { value: unknown; changed: boolean } {
+  if (typeof v === "string") {
+    return v.length > TEXT_MAX_CHARS ? { value: `${v.slice(0, TEXT_MAX_CHARS)}…`, changed: true } : { value: v, changed: false };
+  }
+  if (Array.isArray(v)) {
+    const items = v.slice(0, ARRAY_MAX_ITEMS).map(clampForModel);
+    return { value: items.map((i) => i.value), changed: items.length !== v.length || items.some((i) => i.changed) };
+  }
+  if (v && typeof v === "object") {
+    const entries = Object.entries(v).map(([k, x]) => ({ k, ...clampForModel(x) }));
+    return {
+      value: Object.fromEntries(entries.map((e) => [e.k, e.value])),
+      changed: entries.some((e) => e.changed),
+    };
+  }
+  return { value: v, changed: false };
+}
+
+/** 个股分析响应逐表处理：STOCK_ANALYSIS_FULL_KEYS 里的表原样保留，其余表压缩；
+ * 压缩后总量仍超通用上限时逐级收紧可压缩表的单表上限。非该接口的响应结构原样返回 */
+function compactStockAnalysis(body: any): unknown {
+  if (!body || !Array.isArray(body.exact) || !Array.isArray(body.latest)) return body;
+  const compactSection = (sectionCap: number) => (s: any) => {
+    if (!s || typeof s !== "object" || s.data == null || STOCK_ANALYSIS_FULL_KEYS.has(s.key)) return s;
+    const { value, changed } = clampForModel(s.data);
+    const text = JSON.stringify(value);
+    if (text.length > sectionCap) {
+      return { ...s, data: `${text.slice(0, sectionCap)}…（该分区数据过长，已截断）`, truncated: true };
+    }
+    return changed ? { ...s, data: value, clamped: true } : s;
+  };
+  let sectionCap = SECTION_MAX_CHARS;
+  for (;;) {
+    const out = {
+      ...body,
+      exact: body.exact.map(compactSection(sectionCap)),
+      latest: body.latest.map(compactSection(sectionCap)),
+      _note: STOCK_ANALYSIS_NOTE,
+    };
+    // 预留 {"status":…,"body":…} 外层的长度
+    if (JSON.stringify(out).length + 64 <= TOOL_RESULT_MAX_CHARS || sectionCap < MIN_SECTION_CHARS) return out;
+    sectionCap = Math.floor(sectionCap / 2);
+  }
 }
 
 /** 请求一轮补全（流式）：文本增量以 text 事件产出，返回本轮完整文本与工具调用 */
@@ -220,7 +352,7 @@ async function* requestChat(
   return { text, toolCalls };
 }
 
-async function execApiRequest(rawArgs: string): Promise<string> {
+async function execApiRequest(rawArgs: string, tradeDay: TradeDayInfo): Promise<string> {
   let args: { method?: string; path?: string; query?: Record<string, unknown>; body?: unknown };
   try {
     args = JSON.parse(rawArgs || "{}");
@@ -235,11 +367,11 @@ async function execApiRequest(rawArgs: string): Promise<string> {
   if (!p.startsWith("/") || p.includes("://")) {
     return JSON.stringify({ error: "path 必须以 / 开头，仅限本应用 API" });
   }
-  const qs = args.query
-    ? new URLSearchParams(Object.entries(args.query).map(([k, v]) => [k, String(v)])).toString()
-    : "";
+  // 个股分析接口按交易日口径补正 date
+  const { path: apiPath, query } = withTradeDayDate(p, args.query, tradeDay);
+  const qs = new URLSearchParams(Object.entries(query).map(([k, v]) => [k, String(v)])).toString();
   try {
-    const resp = await fetch(`${API_BASE}${p}${qs ? `?${qs}` : ""}`, {
+    const resp = await fetch(`${API_BASE}${apiPath}${qs ? `?${qs}` : ""}`, {
       method,
       headers: BODY_METHODS.has(method) ? { "Content-Type": "application/json" } : undefined,
       body: BODY_METHODS.has(method) && args.body != null ? JSON.stringify(args.body) : undefined,
@@ -253,10 +385,10 @@ async function execApiRequest(rawArgs: string): Promise<string> {
     } catch {
       /* 非 JSON 原样返回 */
     }
+    const isStockAnalysis = apiPath.replace(/\/+$/, "") === STOCK_ANALYSIS_PATH;
+    if (isStockAnalysis) body = compactStockAnalysis(body);
     const out = JSON.stringify({ status: resp.status, body });
-    return out.length > TOOL_RESULT_MAX_CHARS
-      ? out.slice(0, TOOL_RESULT_MAX_CHARS) + "…（响应过长已截断）"
-      : out;
+    return out.length > TOOL_RESULT_MAX_CHARS ? out.slice(0, TOOL_RESULT_MAX_CHARS) + "…（响应过长已截断）" : out;
   } catch (e: any) {
     return JSON.stringify({ error: String(e?.message ?? e) });
   }
@@ -279,9 +411,12 @@ export async function* runAnalyzerTurn(
     return;
   }
 
+  // 个股分析的取数日期口径：当日为 A 股交易日取当日，否则取最近一个交易日
+  const tradeDay = await resolveTradeDay();
+
   // 与持仓管家同款上下文策略：最近 10 条历史（user/assistant 原文）+ 最新消息，引擎侧无跨轮记忆
   const messages: unknown[] = [
-    { role: "system", content: ANALYZER_SYSTEM_PROMPT },
+    { role: "system", content: ANALYZER_SYSTEM_PROMPT + tradeDayPrompt(tradeDay) },
     ...history.slice(-10).map((m) => ({ role: m.role === "user" ? "user" : "assistant", content: m.content })),
     { role: "user", content: userMessage },
   ];
@@ -311,12 +446,13 @@ export async function* runAnalyzerTurn(
         try {
           const parsed = JSON.parse(call.args || "{}");
           methodLabel = String(parsed.method ?? "GET").toUpperCase();
-          pathLabel = String(parsed.path ?? "");
+          // 只展示路径本身：模型偶尔把查询串拼在 path 里，标签与其他接口保持一致
+          pathLabel = String(parsed.path ?? "").split("?")[0];
         } catch {
           /* 仅用于前端展示，解析失败忽略 */
         }
         yield { type: "tool", toolName: `${methodLabel} ${pathLabel}`.trim() };
-        const result = await execApiRequest(call.args);
+        const result = await execApiRequest(call.args, tradeDay);
         messages.push({ role: "tool", tool_call_id: call.id, content: result });
       }
     }

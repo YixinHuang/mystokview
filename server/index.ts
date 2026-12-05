@@ -8,6 +8,7 @@ import {
   seedIfEmpty,
   holdingRepo,
   chatRepo,
+  quoteCacheRepo,
   techSnapshotRepo,
   newsSnapshotRepo,
   consensusSnapshotRepo,
@@ -27,9 +28,10 @@ import {
   type HoldingRow,
   localDate,
 } from "./db.js";
-import { fetchQuotes, checkAuth, isWestockInstalled, searchCode, fetchNews, fetchNewsDetail, fetchTechnical, fetchConsensus, fetchReports, fetchReportDetail, fetchFundFlow, fetchBlockMargin, type Quote } from "./market.js";
+import { fetchQuotes, checkAuth, isWestockInstalled, searchCode, fetchNews, fetchNewsDetail, fetchTechnical, fetchConsensus, fetchReports, fetchReportDetail, fetchFundFlow, fetchBlockMargin, fetchTradeCalendar, type Quote } from "./market.js";
 import { WindMCPClient, fetchWindNews, fetchWindConsensus, fetchWindRisk, fetchWindEvents, fetchWindMoneyFlow, fetchWindToolData, fetchWindBiasPsy, loadWindApiKey, WIND_MCP_ENDPOINT } from "./windMcp.js";
 import type { WindToolHoldingResult } from "./windMcp.js";
+import { shiftDate, summarizeTradeDays, type TradeDaySummary } from "./tradeDay.js";
 import { runHousekeeperTurn, type AgentStreamEvent } from "./agent.js";
 import { runAnalyzerTurn } from "./myagent.js";
 
@@ -1524,6 +1526,133 @@ windToolRoute("/api/wind-technical", windTechnicalSnapshotRepo, "stock_get_techn
   },
 });
 windToolRoute("/api/wind-profile", windProfileSnapshotRepo, "stock_get_company_profile");
+
+// ---------- 个股分析 API ----------
+
+/** 个股分析的一个数据分区：key 为数据表名 */
+interface StockAnalysisSection {
+  key: string;
+  label: string;
+  date: string | null; // 实际命中的快照日期，无记录为 null
+  has_data: boolean;
+  data: unknown; // 快照 payload（已剔除 error 字段），无记录为 null
+  error: string | null; // 该次抓取时记录的错误
+  hint: string | null; // 无数据时的说明
+}
+
+type StockAnalysisSource = { key: string; label: string; repo: SnapshotRepo };
+
+// 第一步：按所选日期精确匹配（行情缓存 quote_cache 另行核对日期，见 quoteAnalysisSection）
+const STOCK_ANALYSIS_EXACT: StockAnalysisSource[] = [
+  { key: "wind_technical_snapshots", label: "Wind技术分析", repo: windTechnicalSnapshotRepo },
+  { key: "wind_moneyflow_snapshots", label: "Wind资金流向", repo: windMoneyFlowSnapshotRepo },
+];
+// 第二步：各表取该股票在库中最近日期的快照
+const STOCK_ANALYSIS_LATEST: StockAnalysisSource[] = [
+  { key: "wind_valuation_snapshots", label: "Wind估值", repo: windValuationSnapshotRepo },
+  { key: "wind_consensus_snapshots", label: "Wind一致预期", repo: windConsensusSnapshotRepo },
+  { key: "wind_risk_snapshots", label: "Wind风险指标", repo: windRiskSnapshotRepo },
+  { key: "wind_profile_snapshots", label: "Wind公司画像", repo: windProfileSnapshotRepo },
+  { key: "wind_events_snapshots", label: "Wind事件", repo: windEventsSnapshotRepo },
+  { key: "wind_updates_snapshots", label: "Wind公司动态", repo: windUpdatesSnapshotRepo },
+  { key: "wind_news_snapshots", label: "Wind新闻", repo: windNewsSnapshotRepo },
+  { key: "news_snapshots", label: "我的新闻", repo: newsSnapshotRepo },
+  { key: "block_margin_snapshots", label: "大宗交易", repo: blockMarginSnapshotRepo },
+  { key: "fund_flow_snapshots", label: "资金流向", repo: fundFlowSnapshotRepo },
+  { key: "reports_snapshots", label: "我的研报", repo: reportsSnapshotRepo },
+];
+
+/** 快照行 → 分区：payload 的 error 提到分区级，其余字段原样作为 data（仓库对象不进响应） */
+function toAnalysisSection(
+  source: { key: string; label: string },
+  row: { date: string; payload: unknown } | null,
+  missingHint: string
+): StockAnalysisSection {
+  const base = { key: source.key, label: source.label };
+  if (!row) return { ...base, date: null, has_data: false, data: null, error: null, hint: missingHint };
+  const { error, ...data } = (row.payload ?? {}) as Record<string, unknown>;
+  const hasData = Object.values(data).some((v) => v !== null && v !== undefined);
+  return {
+    ...base,
+    date: row.date,
+    has_data: hasData,
+    data,
+    error: typeof error === "string" && error.trim() ? error : null,
+    hint: hasData ? null : "该次快照未抓到数据",
+  };
+}
+
+/** 行情缓存分区：quote_cache 以 code 为主键、每只股票只保留最新一条（无按日历史）。
+ * 所选日期与抓取日期（fetched_at）或行情日期（quote_time，K 线最新一根的日期）任一相同即命中：
+ * 非交易日抓到的多是上一交易日的行情，只认抓取日期的话周末 / 节假日就取不到最近交易日的行情 */
+function quoteAnalysisSection(code: string, date: string): StockAnalysisSection {
+  const row = quoteCacheRepo.getRow(code);
+  const fetchedDate = row ? (row.fetched_at || "").slice(0, 10) : "";
+  const quoteDate = row ? (row.quote_time || "").slice(0, 10) : "";
+  const missingHint = row
+    ? `quote_cache 每只股票仅保留最新一条行情（当前为 ${row.quote_time || "--"} 行情、${row.fetched_at || "--"} 抓取），所选日期无行情缓存`
+    : "quote_cache 中暂无该股票的行情缓存";
+  return toAnalysisSection(
+    { key: "quote_cache", label: "行情缓存" },
+    row && (fetchedDate === date || quoteDate === date) ? { date, payload: row } : null,
+    missingHint
+  );
+}
+
+// 持仓下拉选项（仅代码与名称，不触发行情查询）
+app.get("/api/stock-analysis/holdings", (_req, res) => {
+  res.json({ holdings: holdingRepo.list().map((r) => ({ code: r.code, name: r.name })) });
+});
+
+// 个股分析：汇总某只持仓在各快照表中的数据，只读本地库（不发起 westock / 万得 MCP 调用）。
+// 第一步 quote_cache / 技术分析 / 资金流向按所选日期精确匹配；第二步其余研究类快照取库内最近日期
+app.get("/api/stock-analysis", (req, res) => {
+  try {
+    const code = String(req.query.code ?? "").trim();
+    const date = String(req.query.date ?? "").trim();
+    if (!SNAP_DATE_RE.test(date)) return res.status(400).json({ error: "date 格式须为 YYYY-MM-DD" });
+    const holding = holdingRepo.getByCode(code);
+    if (!holding) return res.status(404).json({ error: "持仓中不存在该证券" });
+    res.json({
+      code: holding.code,
+      name: holding.name,
+      date,
+      exact: [
+        quoteAnalysisSection(code, date),
+        ...STOCK_ANALYSIS_EXACT.map((s) => toAnalysisSection(s, s.repo.getByCodeDate(code, date), "所选日期无快照")),
+      ],
+      latest: STOCK_ANALYSIS_LATEST.map((s) => toAnalysisSection(s, s.repo.getLatestByCode(code), "库内暂无该股票的快照")),
+    });
+  } catch (e: any) {
+    res.status(500).json({ error: String(e?.message ?? e) });
+  }
+});
+
+// ---------- 交易日历 API ----------
+
+// 交易日历当天不变：按日缓存，并缓存进行中的请求（同日并发只查一次 westock）
+let tradeDayCache: { date: string; promise: Promise<TradeDaySummary> } | null = null;
+
+async function loadTradeDaySummary(today: string): Promise<TradeDaySummary> {
+  // 向前取 30 天，足够跨过春节 / 国庆的最长连续休市
+  const calendar = await fetchTradeCalendar(shiftDate(today, -30), today).catch(() => []);
+  return summarizeTradeDays(today, calendar);
+}
+
+// 今日是否 A 股交易日 + 最近一个交易日（智能分析引擎为个股分析选定取数日期用）。
+// westock 不可用或未授权时退化为按工作日推断，响应 source 标明来源
+app.get("/api/trade-calendar", async (_req, res) => {
+  const today = todayStr();
+  if (tradeDayCache?.date !== today) {
+    tradeDayCache = { date: today, promise: loadTradeDaySummary(today) };
+  }
+  try {
+    res.json(await tradeDayCache.promise);
+  } catch (e: any) {
+    tradeDayCache = null; // loadTradeDaySummary 不应抛错；万一抛了不缓存失败结果
+    res.status(500).json({ error: String(e?.message ?? e) });
+  }
+});
 
 // ---------- AI 对话（SSE） ----------
 

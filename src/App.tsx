@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { Layout, Menu } from "tdesign-react";
-import { WalletIcon, ChatBubbleIcon, ArticleIcon, ChartAnalyticsIcon, FlagIcon, Flag1Icon, BookIcon, MoneyIcon, CurrencyExchangeIcon, ArrowLeftRight1Icon, CloudIcon, DashboardIcon, CalendarEventIcon, ChartBarIcon, NotificationIcon, ChartLineData1Icon, UserCircleIcon, LightbulbIcon } from "tdesign-icons-react";
+import { WalletIcon, ChatBubbleIcon, ArticleIcon, ChartAnalyticsIcon, FlagIcon, Flag1Icon, BookIcon, MoneyIcon, CurrencyExchangeIcon, ArrowLeftRight1Icon, CloudIcon, DashboardIcon, CalendarEventIcon, ChartBarIcon, NotificationIcon, ChartLineData1Icon, UserCircleIcon, LightbulbIcon, AnalyticsIcon } from "tdesign-icons-react";
 import HoldingsPage from "./pages/HoldingsPage";
 import ChatPage from "./pages/ChatPage";
+import StockAnalysisPage from "./pages/StockAnalysisPage";
 import AnalyzerPage from "./pages/AnalyzerPage";
 import NewsPage from "./pages/NewsPage";
 import WindNewsPage from "./pages/WindNewsPage";
@@ -34,9 +35,11 @@ export default function App() {
 
   return (
     <Layout style={{ height: "100vh" }}>
+      {/* 菜单项较多（19 项约 810px 高），矮视口下侧栏需可滚动，否则末尾菜单项被截掉。
+          overflowX 保持 hidden：TDesign 菜单自带 232px 最小宽度，本就超出 180px 侧栏并被内容区盖住 */}
       <Aside
         width="180px"
-        style={{ background: "var(--td-bg-color-container)", borderRight: "1px solid var(--td-component-stroke)" }}
+        style={{ background: "var(--td-bg-color-container)", borderRight: "1px solid var(--td-component-stroke)", overflowY: "auto", overflowX: "hidden" }}
       >
         <div style={{ padding: "18px 24px 10px", fontWeight: 600, fontSize: 16 }}>
           工作台
@@ -96,6 +99,9 @@ export default function App() {
           </Menu.MenuItem>
           <Menu.MenuItem value="chat" icon={<ChatBubbleIcon />}>
             持仓管家
+          </Menu.MenuItem>
+          <Menu.MenuItem value="stockanalysis" icon={<AnalyticsIcon />}>
+            个股分析
           </Menu.MenuItem>
           <Menu.MenuItem value="analyzer" icon={<LightbulbIcon />}>
             智能分析
@@ -187,6 +193,11 @@ export default function App() {
           {visited.has("chat") && (
             <div style={{ display: page === "chat" ? "block" : "none", height: "100%" }}>
               <ChatPage />
+            </div>
+          )}
+          {visited.has("stockanalysis") && (
+            <div style={{ display: page === "stockanalysis" ? "block" : "none" }}>
+              <StockAnalysisPage />
             </div>
           )}
           {visited.has("analyzer") && (

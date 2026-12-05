@@ -492,3 +492,40 @@ export interface AnalyzerHistoryPayload {
   availableDates: string[];
   isHistorical: boolean;
 }
+
+/** 个股分析的持仓下拉选项 */
+export interface StockAnalysisHolding {
+  code: string;
+  name: string;
+}
+
+/** quote_cache 缓存行（字段与表列一致） */
+export interface StockAnalysisQuote {
+  code: string;
+  name: string | null;
+  price: number | null;
+  prev_close: number | null;
+  change_percent: number | null;
+  quote_time: string | null; // 行情日期（K 线最新一根的日期）
+  fetched_at: string | null; // 抓取时间 YYYY-MM-DD HH:MM:SS
+}
+
+/** 个股分析的一个数据分区：key 为数据表名，date 为实际命中的快照日期（无记录为 null） */
+export interface StockAnalysisSection {
+  key: string;
+  label: string;
+  date: string | null;
+  has_data: boolean;
+  data: any; // 快照 payload（已剔除 error 字段），无记录为 null
+  error: string | null; // 该次抓取时记录的错误
+  hint: string | null; // 无数据时的说明
+}
+
+/** 个股分析汇总接口响应：exact 按所选日期精确匹配，latest 取库内最近日期的快照 */
+export interface StockAnalysisPayload {
+  code: string;
+  name: string;
+  date: string;
+  exact: StockAnalysisSection[];
+  latest: StockAnalysisSection[];
+}

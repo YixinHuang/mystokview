@@ -1,5 +1,10 @@
 /* 通用 JSON 递归渲染器：对象→嵌套小节，对象数组→表格，标量数组→行，标量→键值行。
    用于 Wind 估值/公司动态/技术分析等 NL 工具返回的异构 JSON 展示。 */
+import type { ReactNode } from "react";
+
+/** 自定义块渲染钩子：对每个节点调用，返回非 null 即采用其渲染结果（节点名由钩子自行展示），null 则走默认渲染 */
+export type JsonBlockRenderer = (name: string | undefined, value: unknown) => ReactNode | null;
+
 const SECONDARY = "var(--td-text-color-secondary)";
 
 function isFilled(v: unknown): boolean {
@@ -61,7 +66,17 @@ function ObjArrayTable({ value }: { value: Array<Record<string, unknown>> }) {
   );
 }
 
-function JsonNode({ name, value, depth }: { name?: string; value: unknown; depth: number }) {
+function JsonNode({
+  name,
+  value,
+  depth,
+  renderBlock,
+}: {
+  name?: string;
+  value: unknown;
+  depth: number;
+  renderBlock?: JsonBlockRenderer;
+}) {
   const pad = { paddingLeft: depth * 12 };
 
   // 深度熔断：超过 8 层的嵌套直接折叠为字符串，防极端嵌套拖垮渲染
@@ -74,6 +89,9 @@ function JsonNode({ name, value, depth }: { name?: string; value: unknown; depth
       </div>
     );
   }
+
+  const custom = renderBlock?.(name, value) ?? null;
+  if (custom !== null) return <div style={pad}>{custom}</div>;
 
   // 标量
   if (!isFilled(value) || typeof value !== "object") {
@@ -119,13 +137,13 @@ function JsonNode({ name, value, depth }: { name?: string; value: unknown; depth
       {name && <div style={{ fontWeight: 600, marginBottom: 2 }}>{name}</div>}
       <div style={{ borderLeft: depth > 0 ? "2px solid var(--td-component-stroke)" : undefined, paddingLeft: depth > 0 ? 10 : 0 }}>
         {entries.map(([k, v]) => (
-          <JsonNode key={k} name={k} value={v} depth={depth + 1} />
+          <JsonNode key={k} name={k} value={v} depth={depth + 1} renderBlock={renderBlock} />
         ))}
       </div>
     </div>
   );
 }
 
-export default function JsonView({ data }: { data: unknown }) {
-  return <JsonNode value={data} depth={0} />;
+export default function JsonView({ data, renderBlock }: { data: unknown; renderBlock?: JsonBlockRenderer }) {
+  return <JsonNode value={data} depth={0} renderBlock={renderBlock} />;
 }

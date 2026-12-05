@@ -1,6 +1,7 @@
 import { execFile, execFileSync } from "child_process";
 import { quoteCacheRepo } from "./db.js";
 import { RateLimiter } from "./rateLimit.js";
+import type { TradeCalendarDay } from "./tradeDay.js";
 
 // westock CLI 全局限流（跨所有子命令共享）：≤ 50 次/分钟（≈0.83 QPS），
 // 避免触发 westock 客户端本地限频（LOCAL_RATE_LIMITED / 请求过于频繁 / 服务限频）
@@ -221,6 +222,18 @@ export async function fetchQuotes(codes: string[]): Promise<MarketResult> {
   }
   quoteCacheRepo.upsertMany([...quotes.values()]);
   return { quotes, stale: false, authRequired: false, authUrl: null, error: null };
+}
+
+/**
+ * 查询 A 股交易日历（westock trade-calendar --start … --end …）。
+ * 未授权时返回空数组，由调用方退化为按工作日推断；其余失败（未安装等）照常抛错。
+ */
+export async function fetchTradeCalendar(start: string, end: string): Promise<TradeCalendarDay[]> {
+  const out = await runWestock(["trade-calendar", "--start", start, "--end", end, "--market", "hs"], 20000);
+  if (AUTH_RE.test(out)) return [];
+  return parseMarkdownTable(out)
+    .map((r) => ({ date: r.date, is_trading: r.isTrading === "是" }))
+    .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d.date));
 }
 
 /** westock news list 的单条新闻 */
