@@ -1538,15 +1538,33 @@ interface StockAnalysisSection {
   data: unknown; // 快照 payload（已剔除 error 字段），无记录为 null
   error: string | null; // 该次抓取时记录的错误
   hint: string | null; // 无数据时的说明
+  fallback?: boolean; // 所选日期无快照，date 为库内最近一次快照的日期
 }
 
 type StockAnalysisSource = { key: string; label: string; repo: SnapshotRepo };
 
-// 第一步：按所选日期精确匹配（行情缓存 quote_cache 另行核对日期，见 quoteAnalysisSection）
+// 第一步：按所选日期精确匹配（行情缓存 quote_cache 另行核对日期，见 quoteAnalysisSection；
+// Wind 技术分析所选日期无快照时回退到库内最近一次快照，见 windTechnicalSection）
 const STOCK_ANALYSIS_EXACT: StockAnalysisSource[] = [
-  { key: "wind_technical_snapshots", label: "Wind技术分析", repo: windTechnicalSnapshotRepo },
   { key: "wind_moneyflow_snapshots", label: "Wind资金流向", repo: windMoneyFlowSnapshotRepo },
 ];
+
+/** Wind 技术分析分区：所选日期无快照（如周末、当天尚未刷新）时取该股票在库内最近一次快照 */
+function windTechnicalSection(code: string, date: string): StockAnalysisSection {
+  const row =
+    windTechnicalSnapshotRepo.getByCodeDate(code, date) ?? windTechnicalSnapshotRepo.getLatestByCode(code);
+  const section = toAnalysisSection(
+    { key: "wind_technical_snapshots", label: "Wind技术分析" },
+    row,
+    "所选日期无快照，库内也没有该股票的快照"
+  );
+  if (!row || row.date === date) return section;
+  return {
+    ...section,
+    fallback: true,
+    hint: section.has_data ? null : `所选日期无快照；库内最近一次（${row.date}）的快照未抓到数据`,
+  };
+}
 // 第二步：各表取该股票在库中最近日期的快照
 const STOCK_ANALYSIS_LATEST: StockAnalysisSource[] = [
   { key: "wind_valuation_snapshots", label: "Wind估值", repo: windValuationSnapshotRepo },
@@ -1605,7 +1623,8 @@ app.get("/api/stock-analysis/holdings", (_req, res) => {
 });
 
 // 个股分析：汇总某只持仓在各快照表中的数据，只读本地库（不发起 westock / 万得 MCP 调用）。
-// 第一步 quote_cache / 技术分析 / 资金流向按所选日期精确匹配；第二步其余研究类快照取库内最近日期
+// 第一步 quote_cache / 资金流向按所选日期精确匹配，Wind 技术分析所选日期无快照时回退到库内最近一次；
+// 第二步其余研究类快照取库内最近日期
 app.get("/api/stock-analysis", (req, res) => {
   try {
     const code = String(req.query.code ?? "").trim();
@@ -1619,6 +1638,7 @@ app.get("/api/stock-analysis", (req, res) => {
       date,
       exact: [
         quoteAnalysisSection(code, date),
+        windTechnicalSection(code, date),
         ...STOCK_ANALYSIS_EXACT.map((s) => toAnalysisSection(s, s.repo.getByCodeDate(code, date), "所选日期无快照")),
       ],
       latest: STOCK_ANALYSIS_LATEST.map((s) => toAnalysisSection(s, s.repo.getLatestByCode(code), "库内暂无该股票的快照")),

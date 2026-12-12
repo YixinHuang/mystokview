@@ -41,7 +41,13 @@ function QuoteCards({ q }: { q: StockAnalysisQuote }) {
   );
 }
 
-/** 分区标题：数据名 + 表名 + 实际快照日期（无数据时标「无数据」） */
+/** 分区的快照日期短文案（组头标签用）：无数据标「无数据」，回退到库内最近一次快照时注明 */
+function dateTagText(section: StockAnalysisSection) {
+  if (!section.has_data) return "无数据";
+  return section.fallback ? `${section.date}（最近一次）` : section.date;
+}
+
+/** 分区标题：数据名 + 表名 + 实际快照日期（无数据时标「无数据」；所选日期无快照而回退时注明取的是库内最近一次） */
 function sectionHeader(section: StockAnalysisSection) {
   return (
     <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -50,6 +56,9 @@ function sectionHeader(section: StockAnalysisSection) {
       <Tag size="small" variant="light" theme={section.has_data ? "primary" : "default"}>
         {section.has_data ? section.date : "无数据"}
       </Tag>
+      {section.fallback && (
+        <span style={{ fontSize: 12, color: "#e37318" }}>所选日期无快照，展示库内最近一次快照</span>
+      )}
     </span>
   );
 }
@@ -83,7 +92,7 @@ function SectionGroup({ title, note, sections }: { title: string; note?: string;
       <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 8 }}>
         {sections.map((s) => (
           <Tag key={s.key} size="small" variant="light" theme={s.has_data ? "primary" : "default"}>
-            {s.label} {s.has_data ? s.date : "无数据"}
+            {s.label} {dateTagText(s)}
           </Tag>
         ))}
       </div>
@@ -101,7 +110,7 @@ function SectionGroup({ title, note, sections }: { title: string; note?: string;
 }
 
 /** 个股分析：选择持仓股票与交易日期，点击「汇总数据」后从本地库汇总该股票在各数据表中的快照。
- * 第一步（行情缓存 / Wind 技术分析 / Wind 资金流向）按所选日期精确匹配，
+ * 第一步（行情缓存 / Wind 资金流向）按所选日期精确匹配，Wind 技术分析所选日期无快照时取库内最近一次，
  * 第二步（其余研究类快照）各取库内最近日期；全程只读本地库，不发起实时抓取。 */
 export default function StockAnalysisPage() {
   const [holdings, setHoldings] = useState<StockAnalysisHolding[] | null>(null);
@@ -217,7 +226,11 @@ export default function StockAnalysisPage() {
             </div>
             {stale && <span style={{ fontSize: 12, color: "#e37318" }}>选择已变更，点击「汇总数据」更新</span>}
           </div>
-          <SectionGroup title={`按所选日期（${result.date}）`} sections={result.exact} />
+          <SectionGroup
+            title={`按所选日期（${result.date}）`}
+            note="Wind 技术分析所选日期无快照时，取该股票在库内最近一次快照"
+            sections={result.exact}
+          />
           <SectionGroup title="按库内最近日期" note="各数据表取该股票在库中最近一次快照，日期见各分区" sections={result.latest} />
         </>
       )}

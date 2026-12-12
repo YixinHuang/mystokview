@@ -519,6 +519,7 @@ export interface StockAnalysisSection {
   data: any; // 快照 payload（已剔除 error 字段），无记录为 null
   error: string | null; // 该次抓取时记录的错误
   hint: string | null; // 无数据时的说明
+  fallback?: boolean; // 所选日期无快照，date 为库内最近一次快照的日期
 }
 
 /** 个股分析汇总接口响应：exact 按所选日期精确匹配，latest 取库内最近日期的快照 */
