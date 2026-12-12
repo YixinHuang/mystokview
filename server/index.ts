@@ -31,7 +31,7 @@ import {
   localDate,
 } from "./db.js";
 import { fetchQuotes, checkAuth, isWestockInstalled, searchCode, fetchNews, fetchNewsDetail, fetchTechnical, fetchConsensus, fetchReports, fetchReportDetail, fetchFundFlow, fetchBlockMargin, fetchTradeCalendar, type Quote } from "./market.js";
-import { WindMCPClient, fetchWindNews, fetchWindConsensus, fetchWindRisk, fetchWindEvents, fetchWindMoneyFlow, fetchWindToolData, fetchWindBiasPsy, loadWindApiKey, WIND_MCP_ENDPOINT } from "./windMcp.js";
+import { WindMCPClient, fetchWindNews, fetchWindConsensus, fetchWindRisk, fetchWindEvents, fetchWindMoneyFlow, fetchWindToolData, fetchWindBiasPsy, loadWindApiKey, WIND_MCP_ENDPOINT, windKeysExhaustedNotice, resetWindKeysIfExhausted } from "./windMcp.js";
 import type { WindToolHoldingResult } from "./windMcp.js";
 import { pickSnapshotLoadDate, shiftDate, summarizeTradeDates, summarizeTradeDays, type TradeDaySummary } from "./tradeDay.js";
 import { runHousekeeperTurn, type AgentStreamEvent } from "./agent.js";
@@ -64,6 +64,11 @@ seedIfEmpty();
 const app = express();
 app.use(cors());
 app.use(express.json());
+// Wind 页面的手动刷新（?force=1）视为「请重新尝试」：KEY 列表已因积分不足全部冷却时清空冷却，充值后点刷新立即生效
+app.use((req, _res, next) => {
+  if (req.path.startsWith("/api/wind-") && req.query.force === "1") resetWindKeysIfExhausted();
+  next();
+});
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
 
@@ -733,10 +738,10 @@ app.get("/api/wind-news", async (req, res) => {
           availableDates: windNewsSnapshotRepo.listDates(),
           configMissing: true,
           refreshed: { code: target.code, noData: true },
-          error: "未找到万得 API Key：请设置环境变量 WIND_API_KEY，或在 ~/.wind-aifinmarket/config 中配置",
+          error: "未找到万得 API Key：请在环境变量（可写入项目根目录 .env）中配置 WIND_API_KEY_LIST（多个 Key 以 | 分隔）或 WIND_API_KEY，或在 ~/.wind-aifinmarket/config 中配置",
         });
       }
-      const client = new WindMCPClient(WIND_MCP_ENDPOINT, apiKey);
+      const client = new WindMCPClient(WIND_MCP_ENDPOINT);
       // 连接探测：与全刷路径一致，MCP 连不上时明确报错而非误报「无数据」
       try {
         await client.listTools();
@@ -837,10 +842,10 @@ app.get("/api/wind-news", async (req, res) => {
     const apiKey = loadWindApiKey();
     if (!apiKey) {
       configMissing = true;
-      topError = "未找到万得 API Key：请设置环境变量 WIND_API_KEY，或在 ~/.wind-aifinmarket/config 中配置";
+      topError = "未找到万得 API Key：请在环境变量（可写入项目根目录 .env）中配置 WIND_API_KEY_LIST（多个 Key 以 | 分隔）或 WIND_API_KEY，或在 ~/.wind-aifinmarket/config 中配置";
     }
     if (!configMissing) {
-      const client = new WindMCPClient(WIND_MCP_ENDPOINT, apiKey);
+      const client = new WindMCPClient(WIND_MCP_ENDPOINT);
       try {
         const tools = await client.listTools();
         console.log(`[wind] MCP 工具: ${tools.map((t) => t.name).join(", ")}`);
@@ -879,7 +884,8 @@ app.get("/api/wind-news", async (req, res) => {
       isHistorical: false,
       availableDates: windNewsSnapshotRepo.listDates(),
       configMissing,
-      error: topError,
+      // KEY 列表全部积分不足时改用统一提示（此时各持仓的 error 是同一条消息）
+      error: windKeysExhaustedNotice() ?? topError,
     });
   } catch (e: any) {
     res.status(500).json({ error: String(e?.message ?? e) });
@@ -1029,7 +1035,8 @@ app.get("/api/wind-consensus", async (req, res) => {
       isHistorical: false,
       availableDates: windConsensusSnapshotRepo.listDates(),
       configMissing,
-      error: topError,
+      // KEY 列表全部积分不足时改用统一提示（此时各持仓的 error 是同一条消息）
+      error: windKeysExhaustedNotice() ?? topError,
     });
   } catch (e: any) {
     res.status(500).json({ error: String(e?.message ?? e) });
@@ -1164,7 +1171,8 @@ app.get("/api/wind-risk", async (req, res) => {
       isHistorical: false,
       availableDates: windRiskSnapshotRepo.listDates(),
       configMissing,
-      error: topError,
+      // KEY 列表全部积分不足时改用统一提示（此时各持仓的 error 是同一条消息）
+      error: windKeysExhaustedNotice() ?? topError,
     });
   } catch (e: any) {
     res.status(500).json({ error: String(e?.message ?? e) });
@@ -1299,7 +1307,8 @@ app.get("/api/wind-events", async (req, res) => {
       isHistorical: false,
       availableDates: windEventsSnapshotRepo.listDates(),
       configMissing,
-      error: topError,
+      // KEY 列表全部积分不足时改用统一提示（此时各持仓的 error 是同一条消息）
+      error: windKeysExhaustedNotice() ?? topError,
     });
   } catch (e: any) {
     res.status(500).json({ error: String(e?.message ?? e) });
@@ -1370,7 +1379,8 @@ app.get("/api/wind-moneyflow", async (req, res) => {
       snapshotDate: today,
       availableDates: windMoneyFlowSnapshotRepo.listDates(),
       configMissing,
-      error: topError,
+      // KEY 列表全部积分不足时改用统一提示（此时各持仓的 error 是同一条消息）
+      error: windKeysExhaustedNotice() ?? topError,
     });
   } catch (e: any) {
     res.status(500).json({ error: String(e?.message ?? e) });
@@ -1550,7 +1560,8 @@ function windToolRoute(
         isHistorical: false,
         availableDates: repo.listDates(),
         configMissing,
-        error: topError,
+        // KEY 列表全部积分不足时改用统一提示（此时各持仓的 error 是同一条消息）
+        error: windKeysExhaustedNotice() ?? topError,
       });
     } catch (e: any) {
       res.status(500).json({ error: String(e?.message ?? e) });

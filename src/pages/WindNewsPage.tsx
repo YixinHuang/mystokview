@@ -233,9 +233,10 @@ export default function WindNewsPage() {
           title="需要配置万得 API Key"
           message={
             <div>
-              未找到 WIND_API_KEY。两种配置方式（二选一）后点击「刷新资讯」：
+              未找到 WIND_API_KEY。三种配置方式（三选一）后点击「刷新资讯」：
               <div style={{ marginTop: 4 }}>
-                1. 设置环境变量 <code>WIND_API_KEY</code>（写入项目根目录 .env 亦可）；2. 在
+                1. 设置环境变量 <code>WIND_API_KEY</code>（写入项目根目录 .env 亦可）；2. 设置环境变量
+                <code>WIND_API_KEY_LIST</code>（多个 Key 用 | 分隔，积分不足时自动切换，写入 .env 亦可）；3. 在
                 <code>~/.wind-aifinmarket/config</code> 中配置 <code>WIND_API_KEY=...</code>。
               </div>
             </div>
@@ -244,7 +245,7 @@ export default function WindNewsPage() {
       )}
 
       {data && !data.configMissing && data.error && (
-        <Alert theme="error" style={{ marginBottom: 16 }} title="万得 MCP 连接失败" message={data.error} />
+        <Alert theme="error" style={{ marginBottom: 16 }} title="万得 MCP 调用失败" message={data.error} />
       )}
 
       {data && (

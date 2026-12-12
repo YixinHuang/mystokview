@@ -33,8 +33,8 @@ export function toWindCode(code: string): string {
   return code; // 其余（如美股）原样交由服务端识别
 }
 
-/** 按 优先级 读取万得 Key：环境变量 > ~/.wind-aifinmarket/config。 */
-export function loadWindApiKey(): string {
+/** 读取单个万得 Key：环境变量 WIND_API_KEY > ~/.wind-aifinmarket/config，未配置返回空串。 */
+function loadSingleWindApiKey(): string {
   const env = (process.env.WIND_API_KEY ?? "").trim();
   if (env) return env;
   const config = path.join(os.homedir(), ".wind-aifinmarket", "config");
@@ -54,6 +54,110 @@ export function loadWindApiKey(): string {
   return "";
 }
 
+/** 万得 Key 列表（即尝试顺序）：WIND_API_KEY_LIST 以 | 分隔多个 Key（去空、去重），未配置时退化为单个 Key。 */
+export function loadWindApiKeys(): string[] {
+  const listed = (process.env.WIND_API_KEY_LIST ?? "")
+    .split("|")
+    .map((s) => s.trim().replace(/^["']|["']$/g, ""))
+    .filter(Boolean);
+  if (listed.length > 0) return [...new Set(listed)];
+  const single = loadSingleWindApiKey();
+  return single ? [single] : [];
+}
+
+/** Key 列表中的第一个（未配置列表时即单个 Key），空串表示未配置；仅用于「是否已配置 Key」的判断。 */
+export function loadWindApiKey(): string {
+  return loadWindApiKeys()[0] ?? "";
+}
+
+/** 万得按积分计费：Key 余额不够时工具返回纯文本「原因：账户积分余额不足，无法完成当前操作…」 */
+const INSUFFICIENT_CREDITS_RE = /积分[^，。]{0,8}不足|余额不足/;
+
+/** 当前 Key 积分不足：由客户端换下一个 Key 重发，不向上抛给调用方 */
+class WindCreditsError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "WindCreditsError";
+  }
+}
+
+/** 文本是万得的积分不足提示时返回 WindCreditsError，否则返回 null */
+function creditsError(text: unknown): WindCreditsError | null {
+  const t = String(text ?? "").trim();
+  return INSUFFICIENT_CREDITS_RE.test(t) ? new WindCreditsError(t.slice(0, 200)) : null;
+}
+
+/** 非 2xx 响应正文里的可读错误信息（JSON 取 message 字段），取不到返回原文 */
+function bodyMessage(text: string): string {
+  try {
+    const m = JSON.parse(text)?.message;
+    if (typeof m === "string" && m) return m;
+  } catch {
+    /* 非 JSON 正文按原文处理 */
+  }
+  return text;
+}
+
+/** Key 列表里的 Key 都已不可用；message 即给用户看的统一提示 */
+export class WindKeysExhaustedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "WindKeysExhaustedError";
+  }
+}
+
+// 单个 Key 报积分不足后的冷却时长：冷却内不再拿它发请求（失败的请求同样占 2 QPS 限流名额），
+// 到期自动重新纳入尝试，充值后不必重启服务
+const KEY_COOLDOWN_MS = 10 * 60_000;
+
+/** 万得 Key 池：记住哪些 Key 积分不足（冷却中），每次调用取「当前该用的 Key」。 */
+class WindKeyPool {
+  private readonly blockedUntil = new Map<string, number>();
+  private cursor = 0; // 上次用到的 Key 下标：换过 Key 后从它往后找，不回头再撞前面欠费的 Key
+  private lastReason = "";
+
+  /** 当前该用的 Key；列表为空或全部在冷却中返回 null */
+  current(): string | null {
+    const keys = loadWindApiKeys();
+    const now = Date.now();
+    for (let step = 0; step < keys.length; step++) {
+      const i = (this.cursor + step) % keys.length;
+      if ((this.blockedUntil.get(keys[i]) ?? 0) <= now) {
+        this.cursor = i;
+        return keys[i];
+      }
+    }
+    return null;
+  }
+
+  /** 记下某 Key 积分不足；返回是否首次记录（并发的几个请求常同时撞上同一个 Key，日志只打一次） */
+  block(key: string, reason: string): boolean {
+    const first = (this.blockedUntil.get(key) ?? 0) <= Date.now();
+    this.blockedUntil.set(key, Date.now() + KEY_COOLDOWN_MS);
+    this.lastReason = reason;
+    return first;
+  }
+
+  /** 全部 Key 都在冷却中时返回统一提示，否则 null */
+  exhaustedNotice(): string | null {
+    const keys = loadWindApiKeys();
+    if (keys.length === 0 || this.current() !== null) return null;
+    return `已尝试当前配置的 KEY 列表（共 ${keys.length} 个）均无法正常使用${this.lastReason ? `：${this.lastReason}` : ""}`;
+  }
+
+  /** 全部 Key 都在冷却中时清空冷却并回到列表第一个 Key（页面手动刷新带 force=1 时调用）：充值后点刷新立即重试，不必等冷却到期 */
+  resetIfExhausted(): void {
+    if (this.current() !== null) return; // 还有能用的 Key：保持当前位置，不回头去撞冷却到期的欠费 Key
+    this.blockedUntil.clear();
+    this.cursor = 0;
+  }
+}
+
+const windKeys = new WindKeyPool();
+
+export const windKeysExhaustedNotice = (): string | null => windKeys.exhaustedNotice();
+export const resetWindKeysIfExhausted = (): void => windKeys.resetIfExhausted();
+
 /** MCP 文档条目（get_financial_news / get_company_announcements 返回） */
 export interface WindDoc {
   title: string;
@@ -64,47 +168,35 @@ export interface WindDoc {
 }
 
 export class WindMCPClient {
-  // 万得 MCP 全局限流（跨服务/实例共享）：QPS ≤ 2，避免触发套餐「每秒请求频率超过限制」
+  // 万得 MCP 全局限流（跨服务/实例共享），名额在 rpc 里取
   private static readonly limiter = new RateLimiter(2, 1000);
   private id = 0;
 
-  constructor(
-    private endpoint: string = WIND_MCP_ENDPOINT,
-    private apiKey: string = ""
-  ) {}
+  // Key 不在构造时固定：每次请求向 Key 池取当前该用的那个，积分不足时由 rpc 换 Key 重发
+  constructor(private endpoint: string = WIND_MCP_ENDPOINT) {}
 
-  private headers() {
-    return {
-      Authorization: `Bearer ${this.apiKey}`,
-      "Content-Type": "application/json",
-      Accept: "application/json, text/event-stream",
-    };
-  }
-
-  /** 发送一条 JSON-RPC 请求，解析 SSE 流或普通 JSON 并返回 result（出错抛异常）。 */
-  /** 发送一条 JSON-RPC 请求，解析 SSE 流或普通 JSON 并返回 result（出错抛异常）。受全局 2 QPS 限流。 */
-  private async rpc(method: string, params: Record<string, unknown>): Promise<any> {
-    await WindMCPClient.limiter.acquire();
+  /** 用指定 Key 发送一条 JSON-RPC 请求，解析 SSE 流或普通 JSON 并返回 result（出错抛异常）。限流名额由 rpc 取。 */
+  private async send(apiKey: string, method: string, params: Record<string, unknown>): Promise<any> {
     this.id += 1;
     const resp = await fetch(this.endpoint, {
       method: "POST",
-      headers: this.headers(),
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      },
       body: JSON.stringify({ jsonrpc: "2.0", id: this.id, method, params }),
       signal: AbortSignal.timeout(60_000),
     });
+    const text = await resp.text();
     if (resp.status === 401) {
       throw new Error("万得 MCP 认证失败，请检查 WIND_API_KEY");
     }
-    if (!resp.ok) {
-      throw new Error(`万得 MCP 请求失败：HTTP ${resp.status}`);
-    }
-
-    const contentType = resp.headers.get("content-type") ?? "";
-    const text = await resp.text();
+    if (!resp.ok) throw creditsError(bodyMessage(text)) ?? new Error(`万得 MCP 请求失败：HTTP ${resp.status}`);
 
     // 响应可能是 SSE（事件按空行分隔，事件内多行 data 需按规范用 \n 拼接），也可能是普通 JSON
     let payload: any = null;
-    if (contentType.includes("text/event-stream")) {
+    if ((resp.headers.get("content-type") ?? "").includes("text/event-stream")) {
       for (const event of text.replace(/\r\n/g, "\n").split("\n\n")) {
         const dataLines = event
           .split("\n")
@@ -128,26 +220,53 @@ export class WindMCPClient {
         /* 保持 null */
       }
     }
-    if (!payload) throw new Error(`万得 MCP 响应中未找到数据: ${text.slice(0, 200)}`);
-    if (payload.error) throw new Error(`万得 MCP 错误: ${JSON.stringify(payload.error)}`);
+    if (!payload) throw creditsError(text) ?? new Error(`万得 MCP 响应中未找到数据: ${text.slice(0, 200)}`);
+    if (payload.error) {
+      throw creditsError(payload.error?.message ?? JSON.stringify(payload.error)) ?? new Error(`万得 MCP 错误: ${JSON.stringify(payload.error)}`);
+    }
     return payload.result;
   }
 
+  /** 发送请求并经 read 提取结果；当前 Key 积分不足时换列表里的下一个 Key 重发同一条请求，其余错误原样上抛。 */
+  private async rpc<T>(method: string, params: Record<string, unknown>, read: (result: any) => T): Promise<T> {
+    // 万得 MCP 全局限流（跨服务/实例共享）：QPS ≤ 2，避免触发套餐「每秒请求频率超过限制」。
+    // 名额要排在取 Key 之前：排队期间同批请求可能已判定某个 Key 欠费，先取 Key 会多白发一次请求
+    for (;;) {
+      await WindMCPClient.limiter.acquire();
+      const apiKey = windKeys.current();
+      if (!apiKey) throw new WindKeysExhaustedError(windKeys.exhaustedNotice() ?? "未找到可用的万得 API Key");
+      try {
+        return read(await this.send(apiKey, method, params));
+      } catch (e) {
+        if (!(e instanceof WindCreditsError)) throw e;
+        if (windKeys.block(apiKey, e.message)) {
+          console.warn(`[wind] 第 ${loadWindApiKeys().indexOf(apiKey) + 1} 个 Key 积分不足，切换到 KEY 列表中的下一个 Key 重试`);
+        }
+      }
+    }
+  }
+
   async listTools(): Promise<Array<{ name: string; description?: string }>> {
-    return (await this.rpc("tools/list", {}))?.tools ?? [];
+    return (await this.rpc("tools/list", {}, (result) => {
+      // tools/list 的结果不经 callTool 解析，积分不足的纯文本要在这里识别，否则会被当成「空工具列表」
+      const credits = creditsError(result?.content?.[0]?.text);
+      if (credits) throw credits;
+      return result;
+    }))?.tools ?? [];
   }
 
   /** 调用服务端工具，把 content[0].text 里的 JSON 字符串解析成 dict。 */
   async callTool(name: string, args: Record<string, unknown>): Promise<any> {
-    const result = await this.rpc("tools/call", { name, arguments: args });
-    try {
-      return JSON.parse(result?.content?.[0]?.text ?? "");
-    } catch {
-      // 服务端返回纯文本错误（如积分不足、限流提示）时原文抛出，让调用方可见；
-      // result 为 null/结构异常时给出可读错误，避免 catch 内二次解引用 TypeError 掩盖原错误
+    return this.rpc("tools/call", { name, arguments: args }, (result) => {
       const text = String(result?.content?.[0]?.text ?? "").trim();
-      throw new Error(text ? `万得工具返回错误：${text.slice(0, 200)}` : "万得工具返回了无法解析的内容");
-    }
+      try {
+        return JSON.parse(text);
+      } catch {
+        // 服务端返回纯文本错误：积分不足抛 WindCreditsError 触发换 Key，其余（限流提示等）原文抛出让调用方可见；
+        // result 为 null/结构异常时给出可读错误，避免 catch 内二次解引用 TypeError 掩盖原错误
+        throw creditsError(text) ?? new Error(text ? `万得工具返回错误：${text.slice(0, 200)}` : "万得工具返回了无法解析的内容");
+      }
+    });
   }
 }
 
@@ -253,9 +372,8 @@ export async function fetchWindConsensus(
   holdings: Array<{ code: string; name: string }>,
   opts: { concurrency?: number } = {}
 ): Promise<Map<string, WindHoldingConsensus>> {
-  const apiKey = loadWindApiKey();
-  if (!apiKey) throw new Error("未找到万得 API Key：请设置环境变量 WIND_API_KEY，或在 ~/.wind-aifinmarket/config 中配置");
-  const client = new WindMCPClient(WIND_STOCK_RESEARCH_ENDPOINT, apiKey);
+  if (!loadWindApiKey()) throw new Error("未找到万得 API Key：请在环境变量（可写入项目根目录 .env）中配置 WIND_API_KEY_LIST（多个 Key 以 | 分隔）或 WIND_API_KEY，或在 ~/.wind-aifinmarket/config 中配置");
+  const client = new WindMCPClient(WIND_STOCK_RESEARCH_ENDPOINT);
   const concurrency = opts.concurrency ?? 2;
   const result = new Map<string, WindHoldingConsensus>();
   for (let i = 0; i < holdings.length; i += concurrency) {
@@ -365,9 +483,8 @@ export async function fetchWindRisk(
   holdings: Array<{ code: string; name: string }>,
   opts: { concurrency?: number } = {}
 ): Promise<Map<string, WindHoldingRisk>> {
-  const apiKey = loadWindApiKey();
-  if (!apiKey) throw new Error("未找到万得 API Key：请设置环境变量 WIND_API_KEY，或在 ~/.wind-aifinmarket/config 中配置");
-  const client = new WindMCPClient(WIND_STOCK_DATA_ENDPOINT, apiKey);
+  if (!loadWindApiKey()) throw new Error("未找到万得 API Key：请在环境变量（可写入项目根目录 .env）中配置 WIND_API_KEY_LIST（多个 Key 以 | 分隔）或 WIND_API_KEY，或在 ~/.wind-aifinmarket/config 中配置");
+  const client = new WindMCPClient(WIND_STOCK_DATA_ENDPOINT);
   const concurrency = opts.concurrency ?? 2;
   const result = new Map<string, WindHoldingRisk>();
   for (let i = 0; i < holdings.length; i += concurrency) {
@@ -413,9 +530,8 @@ export async function fetchWindEvents(
   holdings: Array<{ code: string; name: string }>,
   opts: { concurrency?: number } = {}
 ): Promise<Map<string, { tables: WindEventTable[]; error: string | null }>> {
-  const apiKey = loadWindApiKey();
-  if (!apiKey) throw new Error("未找到万得 API Key：请设置环境变量 WIND_API_KEY，或在 ~/.wind-aifinmarket/config 中配置");
-  const client = new WindMCPClient(WIND_STOCK_DATA_ENDPOINT, apiKey);
+  if (!loadWindApiKey()) throw new Error("未找到万得 API Key：请在环境变量（可写入项目根目录 .env）中配置 WIND_API_KEY_LIST（多个 Key 以 | 分隔）或 WIND_API_KEY，或在 ~/.wind-aifinmarket/config 中配置");
+  const client = new WindMCPClient(WIND_STOCK_DATA_ENDPOINT);
   const concurrency = opts.concurrency ?? 2;
   const result = new Map<string, { tables: WindEventTable[]; error: string | null }>();
   for (let i = 0; i < holdings.length; i += concurrency) {
@@ -483,9 +599,8 @@ export async function fetchWindMoneyFlow(
   holdings: Array<{ code: string; name: string }>,
   opts: { concurrency?: number } = {}
 ): Promise<Map<string, WindHoldingMoneyFlow>> {
-  const apiKey = loadWindApiKey();
-  if (!apiKey) throw new Error("未找到万得 API Key：请设置环境变量 WIND_API_KEY，或在 ~/.wind-aifinmarket/config 中配置");
-  const client = new WindMCPClient(WIND_STOCK_RESEARCH_ENDPOINT, apiKey);
+  if (!loadWindApiKey()) throw new Error("未找到万得 API Key：请在环境变量（可写入项目根目录 .env）中配置 WIND_API_KEY_LIST（多个 Key 以 | 分隔）或 WIND_API_KEY，或在 ~/.wind-aifinmarket/config 中配置");
+  const client = new WindMCPClient(WIND_STOCK_RESEARCH_ENDPOINT);
   const concurrency = opts.concurrency ?? 2;
   const result = new Map<string, WindHoldingMoneyFlow>();
   for (let i = 0; i < holdings.length; i += concurrency) {
@@ -517,9 +632,8 @@ export async function fetchWindToolData(
   tool: string,
   opts: { concurrency?: number } = {}
 ): Promise<Map<string, WindToolHoldingResult>> {
-  const apiKey = loadWindApiKey();
-  if (!apiKey) throw new Error("未找到万得 API Key：请设置环境变量 WIND_API_KEY，或在 ~/.wind-aifinmarket/config 中配置");
-  const client = new WindMCPClient(WIND_STOCK_RESEARCH_ENDPOINT, apiKey);
+  if (!loadWindApiKey()) throw new Error("未找到万得 API Key：请在环境变量（可写入项目根目录 .env）中配置 WIND_API_KEY_LIST（多个 Key 以 | 分隔）或 WIND_API_KEY，或在 ~/.wind-aifinmarket/config 中配置");
+  const client = new WindMCPClient(WIND_STOCK_RESEARCH_ENDPOINT);
   const concurrency = opts.concurrency ?? 2;
   const result = new Map<string, WindToolHoldingResult>();
   for (let i = 0; i < holdings.length; i += concurrency) {
@@ -563,9 +677,8 @@ export async function fetchWindBiasPsy(
   date: string,
   opts: { concurrency?: number } = {}
 ): Promise<Map<string, Record<string, any> | null>> {
-  const apiKey = loadWindApiKey();
-  if (!apiKey) throw new Error("未找到万得 API Key：请设置环境变量 WIND_API_KEY，或在 ~/.wind-aifinmarket/config 中配置");
-  const client = new WindMCPClient(WIND_STOCK_DATA_ENDPOINT, apiKey);
+  if (!loadWindApiKey()) throw new Error("未找到万得 API Key：请在环境变量（可写入项目根目录 .env）中配置 WIND_API_KEY_LIST（多个 Key 以 | 分隔）或 WIND_API_KEY，或在 ~/.wind-aifinmarket/config 中配置");
+  const client = new WindMCPClient(WIND_STOCK_DATA_ENDPOINT);
   const concurrency = opts.concurrency ?? 2;
   const result = new Map<string, Record<string, any> | null>();
   for (let i = 0; i < holdings.length; i += concurrency) {
