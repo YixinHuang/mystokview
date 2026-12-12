@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Button, Card, Dialog, Loading, MessagePlugin, Space, Tag } from "tdesign-react";
 import { RefreshIcon } from "tdesign-icons-react";
 import AuthBanner from "../components/AuthBanner";
-import { SnapshotDatePicker, SnapshotDateTags } from "../components/snapshot";
+import { SnapshotDatePicker, SnapshotDateTags, SnapshotStatus, SnapshotEmptyNotice } from "../components/snapshot";
 import { pnlClass } from "../utils";
 import type { ReportDetail, ReportEntry, ReportItem, ReportsPayload } from "../types";
 
@@ -58,7 +58,8 @@ function HoldingReports({ entry, onOpen }: { entry: ReportEntry; onOpen: (item: 
 }
 
 /** 我的研报：每只持仓展示最新研报列表（westock report list），点击弹窗查看正文（westock report detail）。
- * 实时抓取按抓取当日持久化到 SQLite，可选日期读取历史快照。 */
+ * 页面加载按交易日规则决定读库还是联机（见 /api/reports）：非交易日、或交易日且库里有当日快照时直接展示库内数据；
+ * 「刷新研报」按钮始终实时抓取并按抓取当日持久化到 SQLite；选了历史日期则读该日快照。 */
 export default function ReportsPage() {
   const [data, setData] = useState<ReportsPayload | null>(null);
   const [loading, setLoading] = useState(false);
@@ -71,12 +72,14 @@ export default function ReportsPage() {
   const mounted = useRef(true);
   const seqRef = useRef(0);
 
-  const refresh = useCallback(async () => {
+  // force 为「刷新研报」与授权完成后的实时抓取：未选历史日期时带 force=1；选了历史日期时仍只读该日快照（与原刷新按钮一致）。
+  // 不带 force 的无参请求是页面加载 / 清除日期，由后端按交易日规则读库
+  const refresh = useCallback(async (force = false) => {
     const seq = ++seqRef.current;
     const d = dateRef.current;
     setLoading(true);
     try {
-      const url = d ? `/api/reports?date=${encodeURIComponent(d)}` : "/api/reports";
+      const url = d ? `/api/reports?date=${encodeURIComponent(d)}` : force ? "/api/reports?force=1" : "/api/reports";
       const r = await fetch(url);
       const j = await r.json();
       if (!r.ok) throw new Error(j.error ?? "请求失败");
@@ -135,21 +138,11 @@ export default function ReportsPage() {
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
         <div>
           <h2 style={{ margin: 0 }}>我的研报</h2>
-          {selectedDate ? (
-            <span style={{ fontSize: 12, color: "var(--td-brand-color)" }}>
-              正在查看 {selectedDate} 的历史快照（来自本地数据库）
-            </span>
-          ) : (
-            lastRefresh && (
-              <span style={{ fontSize: 12, color: "var(--td-text-color-secondary)" }}>
-                上次刷新 {lastRefresh}
-              </span>
-            )
-          )}
+          <SnapshotStatus selectedDate={selectedDate} data={data} lastRefresh={lastRefresh} refreshLabel="刷新研报" />
         </div>
         <Space>
           <SnapshotDatePicker value={selectedDate} onChange={pickDate} />
-          <Button icon={<RefreshIcon />} loading={loading} onClick={() => refresh()}>
+          <Button icon={<RefreshIcon />} loading={loading} onClick={() => refresh(true)}>
             刷新研报
           </Button>
         </Space>
@@ -157,24 +150,24 @@ export default function ReportsPage() {
 
       {data && <SnapshotDateTags dates={data.availableDates} selected={selectedDate} onPick={pickDate} />}
 
-      {data && data.fromDb && data.items.every((i) => i.reports.length === 0) && (
-        <div style={{ marginBottom: 12, fontSize: 13, color: "var(--td-text-color-secondary)" }}>
-          {selectedDate} 暂无历史快照，可从上方「历史快照」标签切换到已有数据的日期，或清除日期后刷新实时数据。
-        </div>
-      )}
+      <SnapshotEmptyNotice
+        show={Boolean(data?.fromDb) && (data?.items.every((i) => i.reports.length === 0) ?? false)}
+        selectedDate={selectedDate}
+        refreshLabel="刷新研报"
+      />
 
       {data?.authRequired && (
         <AuthBanner
           authUrl={data.authUrl}
           stale={false}
-          onDone={() => refresh()}
+          onDone={() => refresh(true)}
           title="研报服务需要授权"
           description="westock 研报服务未授权，暂时无法获取持仓研报。完成授权后点击「刷新研报」即可恢复。"
         />
       )}
 
       {data && (
-        <Card bordered title={`${data.fromDb ? `${data.date} ` : ""}持仓研报（${data.items.length} 只）`}>
+        <Card bordered title={`${data.fromDb && data.date ? `${data.date} ` : ""}持仓研报（${data.items.length} 只）`}>
           {data.items.length === 0 ? (
             <div style={{ fontSize: 13, color: "var(--td-text-color-secondary)", padding: "8px 0" }}>
               暂无持仓，请先在「我的持仓」页新增。

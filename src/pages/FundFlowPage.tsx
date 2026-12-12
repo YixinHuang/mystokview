@@ -3,7 +3,7 @@ import { Button, Card, Space, Tag, MessagePlugin } from "tdesign-react";
 import { RefreshIcon } from "tdesign-icons-react";
 import AuthBanner from "../components/AuthBanner";
 import MarginSection from "../components/MarginSection";
-import { SnapshotDatePicker, SnapshotDateTags } from "../components/snapshot";
+import { SnapshotDatePicker, SnapshotDateTags, SnapshotStatus, SnapshotEmptyNotice } from "../components/snapshot";
 import { fmtAmount, fmtShares, fmtYi, pnlClass } from "../utils";
 import type {
   FundFlowEntry,
@@ -154,7 +154,9 @@ function FlowRow({ entry }: { entry: FundFlowEntry }) {
 }
 
 /** 资金流向：每只持仓展示个股资金流向（westock fund flow）+ 融资融券（A 股）+ 北向持仓（A 股）
- * + 卖空与南下持仓（港股）。实时抓取按抓取当日持久化到 SQLite，可选日期读取历史快照。 */
+ * + 卖空与南下持仓（港股）。
+ * 页面加载按交易日规则决定读库还是联机（见 /api/fund-flow）：非交易日、或交易日且库里有当日快照时直接展示库内数据；
+ * 「刷新资金」按钮始终实时抓取并按抓取当日持久化到 SQLite；选了历史日期则读该日快照。 */
 export default function FundFlowPage() {
   const [data, setData] = useState<FundFlowPayload | null>(null);
   const [loading, setLoading] = useState(false);
@@ -164,12 +166,14 @@ export default function FundFlowPage() {
   const mounted = useRef(true);
   const seqRef = useRef(0);
 
-  const refresh = useCallback(async () => {
+  // force 为「刷新资金」与授权完成后的实时抓取：未选历史日期时带 force=1；选了历史日期时仍只读该日快照（与原刷新按钮一致）。
+  // 不带 force 的无参请求是页面加载 / 清除日期，由后端按交易日规则读库
+  const refresh = useCallback(async (force = false) => {
     const seq = ++seqRef.current;
     const d = dateRef.current;
     setLoading(true);
     try {
-      const url = d ? `/api/fund-flow?date=${encodeURIComponent(d)}` : "/api/fund-flow";
+      const url = d ? `/api/fund-flow?date=${encodeURIComponent(d)}` : force ? "/api/fund-flow?force=1" : "/api/fund-flow";
       const r = await fetch(url);
       const j = await r.json();
       if (!r.ok) throw new Error(j.error ?? "请求失败");
@@ -207,21 +211,11 @@ export default function FundFlowPage() {
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
         <div>
           <h2 style={{ margin: 0 }}>资金流向</h2>
-          {selectedDate ? (
-            <span style={{ fontSize: 12, color: "var(--td-brand-color)" }}>
-              正在查看 {selectedDate} 的历史快照（来自本地数据库）
-            </span>
-          ) : (
-            lastRefresh && (
-              <span style={{ fontSize: 12, color: "var(--td-text-color-secondary)" }}>
-                上次刷新 {lastRefresh}
-              </span>
-            )
-          )}
+          <SnapshotStatus selectedDate={selectedDate} data={data} lastRefresh={lastRefresh} refreshLabel="刷新资金" />
         </div>
         <Space>
           <SnapshotDatePicker value={selectedDate} onChange={pickDate} />
-          <Button icon={<RefreshIcon />} loading={loading} onClick={() => refresh()}>
+          <Button icon={<RefreshIcon />} loading={loading} onClick={() => refresh(true)}>
             刷新资金
           </Button>
         </Space>
@@ -229,17 +223,17 @@ export default function FundFlowPage() {
 
       {data && <SnapshotDateTags dates={data.availableDates} selected={selectedDate} onPick={pickDate} />}
 
-      {data && data.fromDb && data.items.every((i) => !i.flow && !i.margin && !i.north && !i.short && !i.south) && (
-        <div style={{ marginBottom: 12, fontSize: 13, color: "var(--td-text-color-secondary)" }}>
-          {selectedDate} 暂无历史快照，可从上方「历史快照」标签切换到已有数据的日期，或清除日期后刷新实时数据。
-        </div>
-      )}
+      <SnapshotEmptyNotice
+        show={Boolean(data?.fromDb) && (data?.items.every((i) => !i.flow && !i.margin && !i.north && !i.short && !i.south) ?? false)}
+        selectedDate={selectedDate}
+        refreshLabel="刷新资金"
+      />
 
       {data?.authRequired && (
         <AuthBanner
           authUrl={data.authUrl}
           stale={false}
-          onDone={() => refresh()}
+          onDone={() => refresh(true)}
           title="资金数据需要授权"
           description="westock 资金数据服务未授权，暂时无法获取资金流向。完成授权后点击「刷新资金」即可恢复。"
         />
@@ -248,7 +242,7 @@ export default function FundFlowPage() {
       {data && (
         <Card bordered title={
           <span>
-            {data.fromDb ? `${data.date} ` : ""}持仓资金流向（{data.summary.total} 只）
+            {data.fromDb && data.date ? `${data.date} ` : ""}持仓资金流向（{data.summary.total} 只）
             <span style={{ marginLeft: 16, fontSize: 13, fontWeight: 400 }}>
               汇总：
               <span className="up" style={{ marginLeft: 4 }}>流入 {data.summary.inflow}</span>

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Button, Card, Space, Tag, MessagePlugin } from "tdesign-react";
 import { RefreshIcon } from "tdesign-icons-react";
 import AuthBanner from "../components/AuthBanner";
-import { SnapshotDatePicker, SnapshotDateTags } from "../components/snapshot";
+import { SnapshotDatePicker, SnapshotDateTags, SnapshotStatus, SnapshotEmptyNotice } from "../components/snapshot";
 import type { ChipAnalysis, TechnicalEntry, TechnicalPayload, TechIndicators, TechSummary } from "../types";
 
 const f2 = (n: number | null | undefined) => (n === null || n === undefined || Number.isNaN(n) ? "--" : n.toFixed(2));
@@ -77,7 +77,8 @@ function TechRow({ entry }: { entry: TechnicalEntry }) {
 }
 
 /** 技术分析：每只持仓展示最新技术指标（westock technical）+ 筹码成本（westock chip）与汇总评级。
- * 实时抓取的结果按（代码, 指标日期）持久化到 SQLite；选择日期后改为读取本地历史快照。 */
+ * 页面加载按交易日规则决定读库还是联机（见 /api/technical）：非交易日、或交易日且库里有当日快照时直接展示库内数据；
+ * 「刷新分析」按钮始终实时抓取，结果按（代码, 指标日期）持久化到 SQLite；选了历史日期则读该日快照。 */
 export default function TechnicalPage() {
   const [data, setData] = useState<TechnicalPayload | null>(null);
   const [loading, setLoading] = useState(false);
@@ -87,12 +88,14 @@ export default function TechnicalPage() {
   const mounted = useRef(true);
   const seqRef = useRef(0);
 
-  const refresh = useCallback(async () => {
+  // force 为「刷新分析」与授权完成后的实时抓取：未选历史日期时带 force=1；选了历史日期时仍只读该日快照（与原刷新按钮一致）。
+  // 不带 force 的无参请求是页面加载 / 清除日期，由后端按交易日规则读库
+  const refresh = useCallback(async (force = false) => {
     const seq = ++seqRef.current;
     const d = dateRef.current;
     setLoading(true);
     try {
-      const url = d ? `/api/technical?date=${encodeURIComponent(d)}` : "/api/technical";
+      const url = d ? `/api/technical?date=${encodeURIComponent(d)}` : force ? "/api/technical?force=1" : "/api/technical";
       const r = await fetch(url);
       const j = await r.json();
       if (!r.ok) throw new Error(j.error ?? "请求失败"); // 500 等错误必须拦下，否则 setData({error}) 会在渲染层崩溃
@@ -131,21 +134,11 @@ export default function TechnicalPage() {
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
         <div>
           <h2 style={{ margin: 0 }}>技术分析</h2>
-          {selectedDate ? (
-            <span style={{ fontSize: 12, color: "var(--td-brand-color)" }}>
-              正在查看 {selectedDate} 的历史快照（来自本地数据库）
-            </span>
-          ) : (
-            lastRefresh && (
-              <span style={{ fontSize: 12, color: "var(--td-text-color-secondary)" }}>
-                上次刷新 {lastRefresh}
-              </span>
-            )
-          )}
+          <SnapshotStatus selectedDate={selectedDate} data={data} lastRefresh={lastRefresh} refreshLabel="刷新分析" />
         </div>
         <Space>
           <SnapshotDatePicker value={selectedDate} onChange={pickDate} />
-          <Button icon={<RefreshIcon />} loading={loading} onClick={() => refresh()}>
+          <Button icon={<RefreshIcon />} loading={loading} onClick={() => refresh(true)}>
             刷新分析
           </Button>
         </Space>
@@ -157,22 +150,22 @@ export default function TechnicalPage() {
         <AuthBanner
           authUrl={data.authUrl}
           stale={false}
-          onDone={() => refresh()}
+          onDone={() => refresh(true)}
           title="技术服务需要授权"
           description="westock 技术分析服务未授权，暂时无法获取技术指标与筹码数据。完成授权后点击「刷新分析」即可恢复。"
         />
       )}
 
-      {data && data.fromDb && data.items.every((i) => !i.tech) && (
-        <div style={{ marginBottom: 12, fontSize: 13, color: "var(--td-text-color-secondary)" }}>
-          {selectedDate} 暂无历史快照，可从上方「历史快照」标签切换到已有数据的日期，或清除日期后刷新实时数据。
-        </div>
-      )}
+      <SnapshotEmptyNotice
+        show={Boolean(data?.fromDb) && (data?.items.every((i) => !i.tech) ?? false)}
+        selectedDate={selectedDate}
+        refreshLabel="刷新分析"
+      />
 
       {data && (
         <Card bordered title={
           <span>
-            {data.fromDb ? `${data.date} 持仓技术分析` : `持仓技术分析`}（{data.summary.total} 只）
+            {data.fromDb && data.date ? `${data.date} 持仓技术分析` : `持仓技术分析`}（{data.summary.total} 只）
             <span style={{ marginLeft: 16, fontSize: 13, fontWeight: 400 }}>
               汇总：
               <span className="up" style={{ marginLeft: 4 }}>偏多 {data.summary.bull}</span>

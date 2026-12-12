@@ -25,6 +25,7 @@ import {
   windUpdatesSnapshotRepo,
   windTechnicalSnapshotRepo,
   windProfileSnapshotRepo,
+  tradeDateRepo,
   type SnapshotRepo,
   type HoldingRow,
   localDate,
@@ -32,7 +33,7 @@ import {
 import { fetchQuotes, checkAuth, isWestockInstalled, searchCode, fetchNews, fetchNewsDetail, fetchTechnical, fetchConsensus, fetchReports, fetchReportDetail, fetchFundFlow, fetchBlockMargin, fetchTradeCalendar, type Quote } from "./market.js";
 import { WindMCPClient, fetchWindNews, fetchWindConsensus, fetchWindRisk, fetchWindEvents, fetchWindMoneyFlow, fetchWindToolData, fetchWindBiasPsy, loadWindApiKey, WIND_MCP_ENDPOINT } from "./windMcp.js";
 import type { WindToolHoldingResult } from "./windMcp.js";
-import { shiftDate, summarizeTradeDays, type TradeDaySummary } from "./tradeDay.js";
+import { pickSnapshotLoadDate, shiftDate, summarizeTradeDates, summarizeTradeDays, type TradeDaySummary } from "./tradeDay.js";
 import { runHousekeeperTurn, type AgentStreamEvent } from "./agent.js";
 import { runAnalyzerTurn } from "./myagent.js";
 import { stockAnalysisMarkdown, type StockAnalysisSection, type StockAnalysisPayload } from "./stockAnalysisMd.js";
@@ -264,23 +265,33 @@ app.get("/api/auth/status", async (_req, res) => {
 
 // ---------- 新闻 API ----------
 
-// 每只持仓的最新一条新闻（westock news list，--type 2 仅新闻）；带 ?date= 时读本地快照
+/** 读某一天的本地新闻快照（不查 westock）；date 为 null 表示库里没有可读的快照，各项新闻置空。extra 为调用方附加的标注字段 */
+function newsFromSnapshot(rows: HoldingRow[], date: string | null, extra: Record<string, unknown> = {}) {
+  const snaps = date ? newsSnapshotRepo.getByDate(date) : null;
+  return {
+    items: rows.map((r) => ({ code: r.code, name: r.name, news: snaps?.get(r.code)?.news ?? null })),
+    date,
+    fromDb: true,
+    availableDates: newsSnapshotRepo.listDates(),
+    authRequired: false,
+    authUrl: null,
+    error: null,
+    ...extra,
+  };
+}
+
+// 每只持仓的最新一条新闻（westock news list，--type 2 仅新闻）。
+// ?date= 读该日本地快照；不带参数时按交易日规则读库或联机（见 snapshotLoadPlan）；
+// ?force=1（页面「刷新新闻」）强制实时抓取并按抓取当日落库
 app.get("/api/news", async (req, res) => {
   try {
     const rows = holdingRepo.list();
     const queryDate = String(req.query.date ?? "").trim();
-    if (SNAP_DATE_RE.test(queryDate)) {
-      const snaps = newsSnapshotRepo.getByDate(queryDate);
-      return res.json({
-        items: rows.map((r) => ({ code: r.code, name: r.name, news: snaps.get(r.code)?.news ?? null })),
-        date: queryDate,
-        fromDb: true,
-        availableDates: newsSnapshotRepo.listDates(),
-        authRequired: false,
-        authUrl: null,
-        error: null,
-      });
-    }
+    if (SNAP_DATE_RE.test(queryDate)) return res.json(newsFromSnapshot(rows, queryDate));
+
+    const plan = await snapshotLoadPlan(newsSnapshotRepo, req.query.force === "1");
+    if (plan) return res.json(newsFromSnapshot(rows, plan.loadDate, plan));
+
     const { news, authRequired, authUrl, error } = await fetchNews(rows.map((r) => r.code));
     const items = rows.map((r) => ({ code: r.code, name: r.name, news: news.get(r.code) ?? null }));
     const snapshots = items
@@ -319,7 +330,8 @@ app.get("/api/news/detail", async (req, res) => {
 });
 
 // 技术分析：每只持仓的最新技术指标（westock technical）+ 筹码成本（westock chip）+ 汇总评级。
-// 带 date 参数时从 SQLite 读该日历史快照（不查 westock）；不带时实时抓取并持久化。
+// ?date= 读该日历史快照（不查 westock）；不带参数时按交易日规则读库或联机（见 snapshotLoadPlan）；
+// ?force=1（页面「刷新分析」）强制实时抓取并按（代码, 指标日期）持久化
 app.get("/api/technical", async (req, res) => {
   try {
     const rows = holdingRepo.list();
@@ -331,24 +343,29 @@ app.get("/api/technical", async (req, res) => {
       total: items.length,
     });
 
-    // 历史快照模式
-    if (SNAP_DATE_RE.test(queryDate)) {
-      const snaps = techSnapshotRepo.getByDate(queryDate);
+    /** 读某一天的本地快照（不查 westock）；date 为 null 表示库里没有可读的快照，各项数据置空 */
+    const fromSnapshot = (date: string | null, extra: Record<string, unknown> = {}) => {
+      const snaps = date ? techSnapshotRepo.getByDate(date) : null;
       const items = rows.map((r) => {
-        const p = snaps.get(r.code);
+        const p = snaps?.get(r.code);
         return { code: r.code, name: r.name, tech: p?.tech ?? null, chip: p?.chip ?? null, summary: p?.summary ?? null };
       });
-      return res.json({
+      return {
         items,
         summary: countByRating(items),
-        date: queryDate,
+        date,
         fromDb: true,
         availableDates: techSnapshotRepo.listDates(),
         authRequired: false,
         authUrl: null,
         error: null,
-      });
-    }
+        ...extra,
+      };
+    };
+    if (SNAP_DATE_RE.test(queryDate)) return res.json(fromSnapshot(queryDate));
+
+    const plan = await snapshotLoadPlan(techSnapshotRepo, req.query.force === "1");
+    if (plan) return res.json(fromSnapshot(plan.loadDate, plan));
 
     // 实时模式：抓取后按（代码, 指标日期）持久化
     const { entries, authRequired, authUrl, error } = await fetchTechnical(rows.map((r) => r.code));
@@ -375,15 +392,25 @@ app.get("/api/technical", async (req, res) => {
   }
 });
 
-// 一致预期：每只持仓的最新一致预期（westock consensus）+ 机构评级（westock rating）+ 股票评分（westock score）+ 汇总评级
+// 一致预期：每只持仓的最新一致预期（westock consensus）+ 机构评级（westock rating）+ 股票评分（westock score）+ 汇总评级。
+// ?date= 读该日历史快照（不查 westock）；不带参数时按交易日规则读库或联机（见 snapshotLoadPlan）；
+// ?force=1（页面「刷新预期」）强制实时抓取并按抓取当日持久化
 app.get("/api/consensus", async (req, res) => {
   try {
     const rows = holdingRepo.list();
     const queryDate = String(req.query.date ?? "").trim();
-    if (SNAP_DATE_RE.test(queryDate)) {
-      const snaps = consensusSnapshotRepo.getByDate(queryDate);
+    const countByRating = (items: Array<{ summary: { rating: string } | null }>) => ({
+      bull: items.filter((i) => i.summary?.rating === "bull").length,
+      neutral: items.filter((i) => i.summary?.rating === "neutral").length,
+      bear: items.filter((i) => i.summary?.rating === "bear").length,
+      total: items.length,
+    });
+
+    /** 读某一天的本地快照（不查 westock）；date 为 null 表示库里没有可读的快照，各项数据置空 */
+    const fromSnapshot = (date: string | null, extra: Record<string, unknown> = {}) => {
+      const snaps = date ? consensusSnapshotRepo.getByDate(date) : null;
       const items = rows.map((r) => {
-        const p = snaps.get(r.code);
+        const p = snaps?.get(r.code);
         return {
           code: r.code,
           name: r.name,
@@ -394,22 +421,23 @@ app.get("/api/consensus", async (req, res) => {
           summary: p?.summary ?? null,
         };
       });
-      return res.json({
+      return {
         items,
-        summary: {
-          bull: items.filter((i) => i.summary?.rating === "bull").length,
-          neutral: items.filter((i) => i.summary?.rating === "neutral").length,
-          bear: items.filter((i) => i.summary?.rating === "bear").length,
-          total: items.length,
-        },
-        date: queryDate,
+        summary: countByRating(items),
+        date,
         fromDb: true,
         availableDates: consensusSnapshotRepo.listDates(),
         authRequired: false,
         authUrl: null,
         error: null,
-      });
-    }
+        ...extra,
+      };
+    };
+    if (SNAP_DATE_RE.test(queryDate)) return res.json(fromSnapshot(queryDate));
+
+    const plan = await snapshotLoadPlan(consensusSnapshotRepo, req.query.force === "1");
+    if (plan) return res.json(fromSnapshot(plan.loadDate, plan));
+
     const { entries, authRequired, authUrl, error } = await fetchConsensus(rows.map((r) => r.code));
     const items = rows.map((r) => {
       const e = entries.get(r.code);
@@ -433,12 +461,7 @@ app.get("/api/consensus", async (req, res) => {
     if (snapshots.length > 0) consensusSnapshotRepo.upsertMany(snapshots);
     res.json({
       items,
-      summary: {
-        bull: items.filter((i) => i.summary?.rating === "bull").length,
-        neutral: items.filter((i) => i.summary?.rating === "neutral").length,
-        bear: items.filter((i) => i.summary?.rating === "bear").length,
-        total: items.length,
-      },
+      summary: countByRating(items),
       date: null,
       fromDb: false,
       availableDates: consensusSnapshotRepo.listDates(),
@@ -451,23 +474,32 @@ app.get("/api/consensus", async (req, res) => {
   }
 });
 
-// 我的研报：每只持仓的最新研报列表（westock report list，每只默认最多 3 条）；带 ?date= 时读本地快照
+// 我的研报：每只持仓的最新研报列表（westock report list，每只默认最多 3 条）。
+// ?date= 读该日历史快照（不查 westock）；不带参数时按交易日规则读库或联机（见 snapshotLoadPlan）；
+// ?force=1（页面「刷新研报」）强制实时抓取并按抓取当日持久化
 app.get("/api/reports", async (req, res) => {
   try {
     const rows = holdingRepo.list();
     const queryDate = String(req.query.date ?? "").trim();
-    if (SNAP_DATE_RE.test(queryDate)) {
-      const snaps = reportsSnapshotRepo.getByDate(queryDate);
-      return res.json({
-        items: rows.map((r) => ({ code: r.code, name: r.name, reports: snaps.get(r.code)?.reports ?? [] })),
-        date: queryDate,
+    /** 读某一天的本地快照（不查 westock）；date 为 null 表示库里没有可读的快照，各项数据置空 */
+    const fromSnapshot = (date: string | null, extra: Record<string, unknown> = {}) => {
+      const snaps = date ? reportsSnapshotRepo.getByDate(date) : null;
+      return {
+        items: rows.map((r) => ({ code: r.code, name: r.name, reports: snaps?.get(r.code)?.reports ?? [] })),
+        date,
         fromDb: true,
         availableDates: reportsSnapshotRepo.listDates(),
         authRequired: false,
         authUrl: null,
         error: null,
-      });
-    }
+        ...extra,
+      };
+    };
+    if (SNAP_DATE_RE.test(queryDate)) return res.json(fromSnapshot(queryDate));
+
+    const plan = await snapshotLoadPlan(reportsSnapshotRepo, req.query.force === "1");
+    if (plan) return res.json(fromSnapshot(plan.loadDate, plan));
+
     const { reports, authRequired, authUrl, error } = await fetchReports(rows.map((r) => r.code));
     const items = rows.map((r) => ({ code: r.code, name: r.name, reports: reports.get(r.code) ?? [] }));
     const snapshots = items
@@ -506,15 +538,24 @@ app.get("/api/reports/detail", async (req, res) => {
 });
 
 // 资金流向：每只持仓的资金流向（fund flow）+ 融资融券（fund margin，A 股）+ 北向持仓（fund north-holding，A 股）
-// + 卖空（fund short，港股）+ 南下持仓（fund south-holding，港股）；带 ?date= 时读本地快照
+// + 卖空（fund short，港股）+ 南下持仓（fund south-holding，港股）。
+// ?date= 读该日历史快照（不查 westock）；不带参数时按交易日规则读库或联机（见 snapshotLoadPlan）；
+// ?force=1（页面「刷新资金」）强制实时抓取并按抓取当日持久化
 app.get("/api/fund-flow", async (req, res) => {
   try {
     const rows = holdingRepo.list();
     const queryDate = String(req.query.date ?? "").trim();
-    if (SNAP_DATE_RE.test(queryDate)) {
-      const snaps = fundFlowSnapshotRepo.getByDate(queryDate);
+    const countByFlow = (items: Array<{ flow: { main_net: number } | null }>) => ({
+      inflow: items.filter((i) => i.flow && i.flow.main_net > 0).length,
+      outflow: items.filter((i) => i.flow && i.flow.main_net < 0).length,
+      total: items.length,
+    });
+
+    /** 读某一天的本地快照（不查 westock）；date 为 null 表示库里没有可读的快照，各项数据置空 */
+    const fromSnapshot = (date: string | null, extra: Record<string, unknown> = {}) => {
+      const snaps = date ? fundFlowSnapshotRepo.getByDate(date) : null;
       const items = rows.map((r) => {
-        const p = snaps.get(r.code);
+        const p = snaps?.get(r.code);
         return {
           code: r.code,
           name: r.name,
@@ -526,21 +567,23 @@ app.get("/api/fund-flow", async (req, res) => {
           summary: p?.summary ?? null,
         };
       });
-      return res.json({
+      return {
         items,
-        summary: {
-          inflow: items.filter((i) => i.flow && i.flow.main_net > 0).length,
-          outflow: items.filter((i) => i.flow && i.flow.main_net < 0).length,
-          total: items.length,
-        },
-        date: queryDate,
+        summary: countByFlow(items),
+        date,
         fromDb: true,
         availableDates: fundFlowSnapshotRepo.listDates(),
         authRequired: false,
         authUrl: null,
         error: null,
-      });
-    }
+        ...extra,
+      };
+    };
+    if (SNAP_DATE_RE.test(queryDate)) return res.json(fromSnapshot(queryDate));
+
+    const plan = await snapshotLoadPlan(fundFlowSnapshotRepo, req.query.force === "1");
+    if (plan) return res.json(fromSnapshot(plan.loadDate, plan));
+
     const { entries, authRequired, authUrl, error } = await fetchFundFlow(rows.map((r) => r.code));
     const items = rows.map((r) => {
       const e = entries.get(r.code);
@@ -572,11 +615,7 @@ app.get("/api/fund-flow", async (req, res) => {
     if (snapshots.length > 0) fundFlowSnapshotRepo.upsertMany(snapshots);
     res.json({
       items,
-      summary: {
-        inflow: items.filter((i) => i.flow && i.flow.main_net > 0).length,
-        outflow: items.filter((i) => i.flow && i.flow.main_net < 0).length,
-        total: items.length,
-      },
+      summary: countByFlow(items),
       date: null,
       fromDb: false,
       availableDates: fundFlowSnapshotRepo.listDates(),
@@ -589,7 +628,9 @@ app.get("/api/fund-flow", async (req, res) => {
   }
 });
 
-// 大宗交易与融资融券：每只持仓的最新大宗交易（westock fund block）+ 融资融券（westock fund margin）+ 汇总
+// 大宗交易与融资融券：每只持仓的最新大宗交易（westock fund block）+ 融资融券（westock fund margin）+ 汇总。
+// ?date= 读该日历史快照（不查 westock）；不带参数时按交易日规则读库或联机（见 snapshotLoadPlan）；
+// ?force=1（页面「刷新数据」）强制实时抓取并按抓取当日持久化
 app.get("/api/block-margin", async (req, res) => {
   try {
     const rows = holdingRepo.list();
@@ -600,23 +641,30 @@ app.get("/api/block-margin", async (req, res) => {
       bear: items.filter((i) => i.summary?.rating === "bear").length,
       total: items.length,
     });
-    if (SNAP_DATE_RE.test(queryDate)) {
-      const snaps = blockMarginSnapshotRepo.getByDate(queryDate);
+
+    /** 读某一天的本地快照（不查 westock）；date 为 null 表示库里没有可读的快照，各项数据置空 */
+    const fromSnapshot = (date: string | null, extra: Record<string, unknown> = {}) => {
+      const snaps = date ? blockMarginSnapshotRepo.getByDate(date) : null;
       const items = rows.map((r) => {
-        const p = snaps.get(r.code);
+        const p = snaps?.get(r.code);
         return { code: r.code, name: r.name, block: p?.block ?? null, margin: p?.margin ?? null, summary: p?.summary ?? null };
       });
-      return res.json({
+      return {
         items,
         summary: countByRating(items),
-        date: queryDate,
+        date,
         fromDb: true,
         availableDates: blockMarginSnapshotRepo.listDates(),
         authRequired: false,
         authUrl: null,
         error: null,
-      });
-    }
+        ...extra,
+      };
+    };
+    if (SNAP_DATE_RE.test(queryDate)) return res.json(fromSnapshot(queryDate));
+
+    const plan = await snapshotLoadPlan(blockMarginSnapshotRepo, req.query.force === "1");
+    if (plan) return res.json(fromSnapshot(plan.loadDate, plan));
     const { entries, authRequired, authUrl, error } = await fetchBlockMargin(rows.map((r) => r.code));
     const items = rows.map((r) => {
       const e = entries.get(r.code);
@@ -1259,71 +1307,66 @@ app.get("/api/wind-events", async (req, res) => {
 });
 
 // Wind 资金流向：万得 MCP stock_get_money_flow_analysis（主力资金/融资融券/陆股通/成交活跃度等）。
-// 加载时优先读当日快照（缺失持仓才补抓）；force=1 强制全量实时抓取并更新当日快照；?date= 读历史
+// ?date= 读该日历史快照；不带参数时按交易日规则读库或联机（见 snapshotLoadPlan）；?force=1（页面「刷新资金」）强制全量实时抓取并更新当日快照
 app.get("/api/wind-moneyflow", async (req, res) => {
   try {
     const rows = holdingRepo.list();
     const today = todayStr();
     const queryDate = String(req.query.date ?? "").trim();
-    if (SNAP_DATE_RE.test(queryDate)) {
-      const snaps = windMoneyFlowSnapshotRepo.getByDate(queryDate);
-      return res.json({
+
+    /** 读某一天的本地快照（不调万得 MCP）；date 为 null 表示库里没有可读的快照，各项数据置空 */
+    const fromSnapshot = (date: string | null, extra: Record<string, unknown> = {}) => {
+      const snaps = date ? windMoneyFlowSnapshotRepo.getByDate(date) : null;
+      return {
         items: rows.map((r) => {
-          const p = snaps.get(r.code);
+          const p = snaps?.get(r.code);
           return { code: r.code, name: r.name, moneyflow: p?.moneyflow ?? null, error: p?.error ?? null };
         }),
-        date: queryDate,
+        date,
         fromDb: true,
-        snapshotDate: queryDate,
+        snapshotDate: date,
         availableDates: windMoneyFlowSnapshotRepo.listDates(),
         configMissing: false,
         error: null,
-      });
-    }
+        ...extra,
+      };
+    };
+    if (SNAP_DATE_RE.test(queryDate)) return res.json(fromSnapshot(queryDate));
 
-    const force = req.query.force === "1";
-    let snaps = windMoneyFlowSnapshotRepo.getByDate(today);
-    const missing = rows.filter((r) => !snaps.has(r.code));
-    let fromDb = false;
+    // 走到联机分支的只有两种情况：刷新按钮（force=1），或今日为交易日而库里还没有当日快照——此时全量抓取
+    const plan = await snapshotLoadPlan(windMoneyFlowSnapshotRepo, req.query.force === "1");
+    if (plan) return res.json(fromSnapshot(plan.loadDate, plan));
+
     let configMissing = false;
     let topError: string | null = null;
-
-    if (!force && missing.length === 0) {
-      // 当日数据已存在，直接读库（页面加载的常规路径）
-      fromDb = true;
-    } else {
-      const targets = force ? rows : missing;
-      try {
-        const entries = await fetchWindMoneyFlow(
-          targets.map((r) => ({ code: r.code, name: r.name }))
-        );
-        // 负缓存：确认无数据（无错误）的持仓也落当日空标记行，下次页面加载不再反复补抓；
-        // per-holding 错误（限频等）不落库，下次加载仍会重试
-        const snapshots = targets
-          .map((r) => {
-            const e = entries.get(r.code);
-            return { code: r.code, date: today, payload: { moneyflow: e?.moneyflow ?? null, error: e?.error ?? "" } };
-          })
-          .filter((s) => s.payload.moneyflow || !s.payload.error);
-        if (snapshots.length > 0) {
-          windMoneyFlowSnapshotRepo.upsertMany(snapshots);
-        }
-      } catch (e: any) {
-        // fetchWindMoneyFlow 仅在 Key 缺失时抛出
-        configMissing = true;
-        topError = String(e?.message ?? e);
+    try {
+      const entries = await fetchWindMoneyFlow(rows.map((r) => ({ code: r.code, name: r.name })));
+      // 负缓存：确认无数据（无错误）的持仓也落当日空标记行；
+      // per-holding 错误（限频等）不落库，下次点「刷新资金」时重试
+      const snapshots = rows
+        .map((r) => {
+          const e = entries.get(r.code);
+          return { code: r.code, date: today, payload: { moneyflow: e?.moneyflow ?? null, error: e?.error ?? "" } };
+        })
+        .filter((s) => s.payload.moneyflow || !s.payload.error);
+      if (snapshots.length > 0) {
+        windMoneyFlowSnapshotRepo.upsertMany(snapshots);
       }
-      snaps = windMoneyFlowSnapshotRepo.getByDate(today); // 重读合并后的当日快照
+    } catch (e: any) {
+      // fetchWindMoneyFlow 仅在 Key 缺失时抛出
+      configMissing = true;
+      topError = String(e?.message ?? e);
     }
 
+    const snaps = windMoneyFlowSnapshotRepo.getByDate(today); // 重读合并后的当日快照
     const items = rows.map((r) => {
       const p = snaps.get(r.code);
       return { code: r.code, name: r.name, moneyflow: p?.moneyflow ?? null, error: p?.error ?? null };
     });
     res.json({
       items,
-      date: fromDb ? today : null,
-      fromDb,
+      date: null,
+      fromDb: false,
       snapshotDate: today,
       availableDates: windMoneyFlowSnapshotRepo.listDates(),
       configMissing,
@@ -1667,24 +1710,48 @@ app.post("/api/stock-analysis/export", (req, res) => {
 
 // ---------- 交易日历 API ----------
 
-// 交易日历当天不变：按日缓存，并缓存进行中的请求（同日并发只查一次 westock）
 let tradeDayCache: { date: string; promise: Promise<TradeDaySummary> } | null = null;
 
 async function loadTradeDaySummary(today: string): Promise<TradeDaySummary> {
+  // trandate 表优先：今日在表的已录入区间内时直接给结论，不查 westock
+  const fromTable = summarizeTradeDates(today, tradeDateRepo);
+  if (fromTable) return fromTable;
   // 向前取 30 天，足够跨过春节 / 国庆的最长连续休市
   const calendar = await fetchTradeCalendar(shiftDate(today, -30), today).catch(() => []);
   return summarizeTradeDays(today, calendar);
 }
 
-// 今日是否 A 股交易日 + 最近一个交易日（智能分析引擎为个股分析选定取数日期用）。
-// westock 不可用或未授权时退化为按工作日推断，响应 source 标明来源
-app.get("/api/trade-calendar", async (_req, res) => {
-  const today = todayStr();
+/** 今日的交易日信息：按日缓存，并缓存进行中的请求（同日并发只查一次 westock）。
+ * /api/trade-calendar 与需要先判断交易日的页面加载（如我的新闻）共用 */
+function tradeDaySummary(today: string): Promise<TradeDaySummary> {
   if (tradeDayCache?.date !== today) {
     tradeDayCache = { date: today, promise: loadTradeDaySummary(today) };
   }
+  return tradeDayCache.promise;
+}
+
+/** 快照页加载（不带参数、非 force）时按交易日规则决定读库还是联机。
+ * 返回 undefined 表示应联机抓取（force=1，或今日为交易日而库里没有当日快照）；
+ * 否则返回要读的快照日期 loadDate 与标注字段——今日非交易日读库里最近一天（不晚于今日）的快照，
+ * 库里一条都没有时 loadDate 为 null，由调用方返回空视图（非交易日不联机） */
+async function snapshotLoadPlan(
+  repo: SnapshotRepo,
+  force: boolean
+): Promise<{ loadDate: string | null; isHistorical: boolean; isTradingDay: boolean } | undefined> {
+  if (force) return undefined;
+  const today = todayStr();
+  const { is_trading_day: isTradingDay } = await tradeDaySummary(today);
+  const loadDate = pickSnapshotLoadDate(today, isTradingDay, repo.listDates());
+  if (!loadDate && isTradingDay) return undefined;
+  return { loadDate, isHistorical: loadDate !== null && loadDate !== today, isTradingDay };
+}
+
+// 今日是否 A 股交易日 + 最近一个交易日（智能分析引擎为个股分析选定取数日期用）。
+// 优先查本地交易日表 trandate；今日不在表的已录入区间内时（早于首个交易日，或尚未录入的年份）改查 westock 交易日历，
+// westock 不可用或未授权时再退化为按工作日推断，响应 source 标明来源（trandate / westock / weekday）
+app.get("/api/trade-calendar", async (_req, res) => {
   try {
-    res.json(await tradeDayCache.promise);
+    res.json(await tradeDaySummary(todayStr()));
   } catch (e: any) {
     tradeDayCache = null; // loadTradeDaySummary 不应抛错；万一抛了不缓存失败结果
     res.status(500).json({ error: String(e?.message ?? e) });

@@ -11,6 +11,7 @@
 - **盈亏分析**：自动计算个股市值、成本、浮动盈亏与百分比、组合权重，以及组合汇总（总市值 / 总成本 / 总浮动盈亏 / 已实现盈亏）。
 - **AI 持仓管家**：对话式查询与操作持仓，AI 通过工具调用本地 API 完成增删改查。
 - **自动刷新**：持仓页每 60 秒静默刷新行情，可手动开关。
+- **快照页按交易日规则加载**（我的新闻 / 技术分析 / 一致预期 / 我的研报 / 资金流向 / 大宗交易 / Wind 资金流向）：打开页面时先判断是否交易日（以本地交易日表 `trandate` 为准）。非交易日、或交易日且库里已有当日快照时直接展示库内数据，不联网；只有交易日且库里没有当日快照时才联网抓取并存库。未选历史日期时，各页右上角的刷新按钮联网抓取最新数据并存库。
 - **个股分析**：选择持仓股票与交易日期，一键汇总该股票在本地各数据表中的快照（行情缓存、技术面、资金面、估值、一致预期、风险、事件、新闻、研报等），只读本地库，不触发实时抓取；并可一键导出为 Markdown 文件（`data/md/股票名称YYYYMMDD.MD`）。
 
 ## 技术栈
@@ -19,7 +20,7 @@
 |---|---|
 | 前端 | React 18 + TypeScript + Vite + TDesign React |
 | 后端 | Node.js + Express 4 + TypeScript（`tsx` 直接运行 TS） |
-| 数据库 | better-sqlite3（本地文件 `data/portfolio.db` 持仓主库 + `data/winddata.db` Wind 研究快照库，均 WAL 模式） |
+| 数据库 | better-sqlite3（本地文件 `data/portfolio.db` 持仓主库 + `data/winddata.db` Wind 研究快照库（含交易日表 `trandate`），均 WAL 模式） |
 | AI | `@tencent-ai/agent-sdk`（内置 CodeBuddy CLI） |
 | 行情 | 外部 CLI `westock`（需单独安装并扫码授权） |
 
@@ -141,7 +142,7 @@ npx codebuddy login     # 浏览器登录（推荐）
 - 流式输出：LLM 的文本增量实时经 SSE 转发到页面；
 - 历史对话按日期回看：与 Wind 快照页同款交互（右上日期选择、左上「历史快照」日期标签、最近日期优先展示），历史视图只读，「今日对话」按钮回到当天；
 - 工具仅限本应用 API（path 必须以 / 开头），会话历史共用 `chat_messages` 表（含 `chatdate` 对话日期列），按 `sessionId = analyzer` 隔离。
-- 个股分析取数：分析单只个股时调用 `GET /api/stock-analysis?code=&date=` 读取该股在本地各数据表中的快照（只读，不触发实时抓取）。取数日期口径为「当日为 A 股交易日取当日，否则取最近一个 A 股交易日」：由 `GET /api/trade-calendar` 基于 westock 交易日历判定（按日缓存；westock 不可用时退化为按周一至周五推断，不含法定节假日），引擎在每轮对话开始时解析并把日期写给模型，模型漏传日期、或在非交易日传了今天时由引擎自动改写，用户明确指定的其他日期保持不变。送入模型时，行情缓存、Wind 技术分析、Wind 资金流向、Wind 估值、Wind 一致预期、Wind 风险指标、资金流向 7 张表的数据保持完整，公司画像、事件、公司动态、新闻、研报、大宗交易等表会压缩（长文本只留开头片段、列表只留前若干项）。
+- 个股分析取数：分析单只个股时调用 `GET /api/stock-analysis?code=&date=` 读取该股在本地各数据表中的快照（只读，不触发实时抓取）。取数日期口径为「当日为 A 股交易日取当日，否则取最近一个 A 股交易日」：由 `GET /api/trade-calendar` 判定（优先查本地交易日表 `trandate`，今日不在表的已录入区间内时改查 westock 交易日历，westock 不可用时退化为按周一至周五推断，不含法定节假日；按日缓存），引擎在每轮对话开始时解析并把日期写给模型，模型漏传日期、或在非交易日传了今天时由引擎自动改写，用户明确指定的其他日期保持不变。送入模型时，行情缓存、Wind 技术分析、Wind 资金流向、Wind 估值、Wind 一致预期、Wind 风险指标、资金流向 7 张表的数据保持完整，公司画像、事件、公司动态、新闻、研报、大宗交易等表会压缩（长文本只留开头片段、列表只留前若干项）。
 
 ---
 
@@ -166,7 +167,7 @@ mystokview/
 │   └── check-prereqs.sh     运行前环境预检（Node / 依赖 / westock）
 ├── server/
 │   ├── index.ts             Express 路由 + 盈亏计算 + SSE 对话
-│   ├── db.ts                建表、种子数据、持仓/行情缓存/聊天仓库
+│   ├── db.ts                建表、种子数据、持仓/行情缓存/聊天/交易日仓库
 │   ├── market.ts            调用 westock，解析行情，未授权回退缓存
 │   └── agent.ts             Agent SDK 封装，系统提示词，SSE 事件流
 ├── src/
@@ -182,8 +183,9 @@ mystokview/
 
 ## 数据说明
 
-- 数据库文件位于 `data/portfolio.db`（持仓主库）与 `data/winddata.db`（Wind 研究快照库，存放 wind_technical / wind_consensus / wind_risk / wind_moneyflow 四张快照表，启动时自动从旧库迁移历史数据），均已被 `.gitignore` 忽略，含个人持仓，请勿提交。
+- 数据库文件位于 `data/portfolio.db`（持仓主库）与 `data/winddata.db`（Wind 研究快照库，存放 wind_technical / wind_consensus / wind_risk / wind_moneyflow 四张快照表，启动时自动从旧库迁移历史数据；另有交易日表 `trandate`，见下），均已被 `.gitignore` 忽略，含个人持仓，请勿提交。
 - 首次启动会自动写入 7 只示例持仓（见 `server/db.ts` 的 `SEED_HOLDINGS`）。正式使用前可在页面删除或替换。
+- A 股交易日表 `trandate`（`data/winddata.db`）：表内只存交易日，存在该日期即交易日。当前覆盖 2026-12-14 ~ 2027-12-31 共 257 天，启动时由 `server/db.ts` 的 `TRADE_DATE_GROUPS` 幂等写入（新环境自动有数据；追加年份或更正日期改该常量，库里已有的日期不会被覆盖）。数据来源：2026-12 取自腾讯自选股 A 股交易日历，2027 依据国务院办公厅 2027 年部分节假日安排推算，最终以沪深交易所公告为准。`GET /api/trade-calendar` 优先用该表判定：今日在已录入区间内即直接给出是否交易日与最近一个交易日（响应 `source` 为 `trandate`，不查 westock）；今日早于表内首个交易日或超出最后一个交易日（尚未录入的年份）时表里没有依据，改查 westock 交易日历，不可用时再按工作日推断（`source` 为 `westock` / `weekday`）。我的新闻 / 技术分析 / 一致预期 / 我的研报 / 资金流向 / 大宗交易 / Wind 资金流向七个页面加载时的交易日判断同此口径。单独调用 `tradeDateRepo.has(date)` 时注意：不在已录入区间内的日期恒为否，须先用 `tradeDateRepo.range()` 确认覆盖范围。
 
 ---
 

@@ -111,7 +111,13 @@ export interface TechnicalEntry {
   summary: TechSummary | null;
 }
 
-export interface TechnicalPayload {
+/** 快照页加载（不带参数）读到库内快照时后端附带的交易日标注字段；「刷新」按钮的实时抓取响应不带这两个字段 */
+export interface SnapshotLoadFlags {
+  isHistorical?: boolean; // 读到库内快照且该日期不是今天
+  isTradingDay?: boolean; // 加载时判定的今日是否交易日（trandate 表优先，口径同 /api/trade-calendar）
+}
+
+export interface TechnicalPayload extends SnapshotLoadFlags {
   items: TechnicalEntry[];
   summary: { bull: number; neutral: number; bear: number; total: number };
   date: string | null;
@@ -163,7 +169,7 @@ export interface ConsensusEntry {
   summary: TechSummary | null;
 }
 
-export interface ConsensusPayload {
+export interface ConsensusPayload extends SnapshotLoadFlags {
   items: ConsensusEntry[];
   summary: { bull: number; neutral: number; bear: number; total: number };
   date: string | null;
@@ -188,7 +194,7 @@ export interface ReportEntry {
   reports: ReportItem[];
 }
 
-export interface ReportsPayload {
+export interface ReportsPayload extends SnapshotLoadFlags {
   items: ReportEntry[];
   date: string | null;
   fromDb: boolean;
@@ -348,7 +354,7 @@ export interface WindMoneyFlowEntry {
   error: string | null;
 }
 
-export interface WindMoneyFlowPayload {
+export interface WindMoneyFlowPayload extends SnapshotLoadFlags {
   items: WindMoneyFlowEntry[];
   date: string | null;
   fromDb: boolean;
@@ -409,7 +415,7 @@ export interface FundFlowEntry {
   summary: TechSummary | null;
 }
 
-export interface FundFlowPayload {
+export interface FundFlowPayload extends SnapshotLoadFlags {
   items: FundFlowEntry[];
   summary: { inflow: number; outflow: number; total: number };
   date: string | null;
@@ -456,7 +462,7 @@ export interface BlockMarginEntry {
   summary: TechSummary | null;
 }
 
-export interface BlockMarginPayload {
+export interface BlockMarginPayload extends SnapshotLoadFlags {
   items: BlockMarginEntry[];
   summary: { bull: number; neutral: number; bear: number; total: number };
   date: string | null;
@@ -467,7 +473,7 @@ export interface BlockMarginPayload {
   error: string | null;
 }
 
-export interface NewsPayload {
+export interface NewsPayload extends SnapshotLoadFlags {
   items: NewsEntry[];
   date: string | null;
   fromDb: boolean;

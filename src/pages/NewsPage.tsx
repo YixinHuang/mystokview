@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Button, Card, Dialog, Loading, Space, Tag, MessagePlugin } from "tdesign-react";
 import { RefreshIcon } from "tdesign-icons-react";
 import AuthBanner from "../components/AuthBanner";
-import { SnapshotDatePicker, SnapshotDateTags, toSnapshotDate } from "../components/snapshot";
+import { SnapshotDatePicker, SnapshotDateTags, SnapshotStatus, SnapshotEmptyNotice, toSnapshotDate } from "../components/snapshot";
 import type { NewsDetail, NewsEntry, NewsItem, NewsPayload } from "../types";
 
 function NewsRow({ entry, onOpen }: { entry: NewsEntry; onOpen: (item: NewsItem) => void }) {
@@ -38,7 +38,8 @@ function NewsRow({ entry, onOpen }: { entry: NewsEntry; onOpen: (item: NewsItem)
 }
 
 /** 我的新闻：每只持仓展示一条最新新闻（westock news list），点击弹窗查看详情（westock news detail）。
- * 实时抓取按抓取当日持久化到 SQLite，可选日期读取历史快照。 */
+ * 页面加载按交易日规则决定读库还是联机（见 /api/news）：今日非交易日、或今日为交易日且库里有当日快照时直接展示库内数据，
+ * 不联机查询；「刷新新闻」按钮始终实时抓取并按抓取当日持久化；选了历史日期则读该日快照。 */
 export default function NewsPage() {
   const [data, setData] = useState<NewsPayload | null>(null);
   const [loading, setLoading] = useState(false);
@@ -51,12 +52,14 @@ export default function NewsPage() {
   const mounted = useRef(true);
   const seqRef = useRef(0);
 
-  const refresh = useCallback(async () => {
+  // force 为「刷新新闻」与授权完成后的实时抓取：未选历史日期时带 force=1；选了历史日期时仍只读该日快照（与原刷新按钮一致）。
+  // 不带 force 的无参请求是页面加载 / 清除日期，由后端按交易日规则读库
+  const refresh = useCallback(async (force = false) => {
     const seq = ++seqRef.current;
     const d = dateRef.current;
     setLoading(true);
     try {
-      const url = d ? `/api/news?date=${encodeURIComponent(d)}` : "/api/news";
+      const url = d ? `/api/news?date=${encodeURIComponent(d)}` : force ? "/api/news?force=1" : "/api/news";
       const r = await fetch(url);
       const j = await r.json();
       if (!r.ok) throw new Error(j.error ?? "请求失败");
@@ -115,21 +118,11 @@ export default function NewsPage() {
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
         <div>
           <h2 style={{ margin: 0 }}>我的新闻</h2>
-          {selectedDate ? (
-            <span style={{ fontSize: 12, color: "var(--td-brand-color)" }}>
-              正在查看 {selectedDate} 的历史快照（来自本地数据库）
-            </span>
-          ) : (
-            lastRefresh && (
-              <span style={{ fontSize: 12, color: "var(--td-text-color-secondary)" }}>
-                上次刷新 {lastRefresh}
-              </span>
-            )
-          )}
+          <SnapshotStatus selectedDate={selectedDate} data={data} lastRefresh={lastRefresh} refreshLabel="刷新新闻" />
         </div>
         <Space>
           <SnapshotDatePicker value={selectedDate} onChange={pickDate} />
-          <Button icon={<RefreshIcon />} loading={loading} onClick={() => refresh()}>
+          <Button icon={<RefreshIcon />} loading={loading} onClick={() => refresh(true)}>
             刷新新闻
           </Button>
         </Space>
@@ -137,24 +130,24 @@ export default function NewsPage() {
 
       {data && <SnapshotDateTags dates={data.availableDates} selected={selectedDate} onPick={pickDate} />}
 
-      {data && data.fromDb && data.items.every((i) => !i.news) && (
-        <div style={{ marginBottom: 12, fontSize: 13, color: "var(--td-text-color-secondary)" }}>
-          {selectedDate} 暂无历史快照，可从上方「历史快照」标签切换到已有数据的日期，或清除日期后刷新实时数据。
-        </div>
-      )}
+      <SnapshotEmptyNotice
+        show={Boolean(data?.fromDb) && (data?.items.every((i) => !i.news) ?? false)}
+        selectedDate={selectedDate}
+        refreshLabel="刷新新闻"
+      />
 
       {data?.authRequired && (
         <AuthBanner
           authUrl={data.authUrl}
           stale={false}
-          onDone={() => refresh()}
+          onDone={() => refresh(true)}
           title="资讯服务需要授权"
           description="westock 资讯服务未授权，暂时无法获取持仓新闻。完成授权后点击「刷新新闻」即可恢复。"
         />
       )}
 
       {data && (
-        <Card bordered title={`${data.fromDb ? `${data.date} ` : ""}持仓资讯（${data.items.length} 只）`}>
+        <Card bordered title={`${data.fromDb && data.date ? `${data.date} ` : ""}持仓资讯（${data.items.length} 只）`}>
           {data.items.length === 0 ? (
             <div style={{ fontSize: 13, color: "var(--td-text-color-secondary)", padding: "8px 0" }}>
               暂无持仓，请先在「我的持仓」页新增。

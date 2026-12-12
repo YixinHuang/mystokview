@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Button, Card, Space, Tag, MessagePlugin } from "tdesign-react";
 import { RefreshIcon } from "tdesign-icons-react";
-import { SnapshotDatePicker, SnapshotDateTags } from "../components/snapshot";
+import { SnapshotDatePicker, SnapshotDateTags, SnapshotStatus, SnapshotEmptyNotice } from "../components/snapshot";
 import type { WindMoneyFlowEntry, WindMoneyFlowPayload } from "../types";
 
 /** 分块渲染顺序：用户关注的三个板块置前 */
@@ -99,7 +99,8 @@ function MoneyFlowRow({ entry }: { entry: WindMoneyFlowEntry }) {
 
 /** Wind 资金流向：每只持仓展示万得 MCP 的资金面数据（stock_get_money_flow_analysis：
  * 主力资金、融资融券、陆股通北向持仓、成交活跃度等）。
- * 页面加载优先读当日快照（缺失持仓仅补抓）；刷新强制实时抓取；可选日期读历史快照。 */
+ * 页面加载按交易日规则决定读库还是联机（见 /api/wind-moneyflow）：非交易日、或交易日且库里有当日快照时直接展示库内数据；
+ * 「刷新资金」按钮始终全量实时抓取并回到当日视图；选了历史日期则读该日快照。 */
 export default function WindMoneyFlowPage() {
   const [data, setData] = useState<WindMoneyFlowPayload | null>(null);
   const [loading, setLoading] = useState(false);
@@ -163,21 +164,7 @@ export default function WindMoneyFlowPage() {
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
         <div>
           <h2 style={{ margin: 0 }}>Wind 资金流向</h2>
-          {selectedDate ? (
-            <span style={{ fontSize: 12, color: "var(--td-brand-color)" }}>
-              正在查看 {selectedDate} 的历史快照（来自本地数据库）
-            </span>
-          ) : data?.fromDb ? (
-            <span style={{ fontSize: 12, color: "var(--td-text-color-secondary)" }}>
-              当日数据来自本地数据库，点「刷新资金」可实时更新
-            </span>
-          ) : (
-            lastRefresh && (
-              <span style={{ fontSize: 12, color: "var(--td-text-color-secondary)" }}>
-                上次刷新 {lastRefresh}
-              </span>
-            )
-          )}
+          <SnapshotStatus selectedDate={selectedDate} data={data} lastRefresh={lastRefresh} refreshLabel="刷新资金" />
         </div>
         <Space>
           <SnapshotDatePicker value={selectedDate} onChange={pickDate} />
@@ -188,6 +175,12 @@ export default function WindMoneyFlowPage() {
       </div>
 
       {data && <SnapshotDateTags dates={data.availableDates} selected={selectedDate} onPick={pickDate} />}
+
+      <SnapshotEmptyNotice
+        show={Boolean(data?.fromDb) && (data?.items.every((e) => !e.moneyflow) ?? false)}
+        selectedDate={selectedDate}
+        refreshLabel="刷新资金"
+      />
 
       {data?.configMissing && (
         <Alert
@@ -211,7 +204,7 @@ export default function WindMoneyFlowPage() {
       )}
 
       {data && (
-        <Card bordered title={`${data.fromDb ? `${data.date} ` : ""}持仓 Wind 资金流向（${data.items.length} 只）`}>
+        <Card bordered title={`${data.fromDb && data.date ? `${data.date} ` : ""}持仓 Wind 资金流向（${data.items.length} 只）`}>
           {data.items.length === 0 ? (
             <div style={{ fontSize: 13, color: "var(--td-text-color-secondary)", padding: "8px 0" }}>
               暂无持仓，请先在「我的持仓」页新增。
