@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Button, Collapse, DatePicker, Select, Space, Tag, MessagePlugin, type SelectOption } from "tdesign-react";
-import { SearchIcon } from "tdesign-icons-react";
+import { SearchIcon, DownloadIcon } from "tdesign-icons-react";
 import SnapshotDataView from "../components/SnapshotDataView";
 import { toSnapshotDate } from "../components/snapshot";
 import { fmtMoney, fmtPct, pnlClass } from "../utils";
@@ -109,7 +109,8 @@ function SectionGroup({ title, note, sections }: { title: string; note?: string;
   );
 }
 
-/** 个股分析：选择持仓股票与交易日期，点击「汇总数据」后从本地库汇总该股票在各数据表中的快照。
+/** 个股分析：选择持仓股票与交易日期，点击「汇总数据」后从本地库汇总该股票在各数据表中的快照；
+ * 「导出数据」把同一份数据写成 Markdown 文件（data/md/股票名称YYYYMMDD.MD）。
  * 第一步（行情缓存 / Wind 资金流向）按所选日期精确匹配，Wind 技术分析所选日期无快照时取库内最近一次，
  * 第二步（其余研究类快照）各取库内最近日期；全程只读本地库，不发起实时抓取。 */
 export default function StockAnalysisPage() {
@@ -118,6 +119,7 @@ export default function StockAnalysisPage() {
   const [date, setDate] = useState(clientToday);
   const [result, setResult] = useState<StockAnalysisPayload | null>(null);
   const [loading, setLoading] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const seqRef = useRef(0);
   const mounted = useRef(true);
 
@@ -155,6 +157,27 @@ export default function StockAnalysisPage() {
       if (seq === seqRef.current) MessagePlugin.error(`汇总数据失败：${e.message}`);
     } finally {
       if (mounted.current && seq === seqRef.current) setLoading(false);
+    }
+  }, [code, date]);
+
+  // 导出按当前所选股票与日期取数；把导出的这份回填页面，保证页面展示的即文件里的
+  const exportMd = useCallback(async () => {
+    setExporting(true);
+    try {
+      const r = await fetch("/api/stock-analysis/export", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code, date }),
+      });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error ?? "请求失败");
+      if (!mounted.current) return;
+      setResult(j.data);
+      MessagePlugin.success(`已导出到 ${j.path}`);
+    } catch (e: any) {
+      MessagePlugin.error(`导出数据失败：${e.message}`);
+    } finally {
+      if (mounted.current) setExporting(false);
     }
   }, [code, date]);
 
@@ -201,6 +224,9 @@ export default function StockAnalysisPage() {
           />
           <Button theme="primary" icon={<SearchIcon />} loading={loading} disabled={!code} onClick={summarize}>
             汇总数据
+          </Button>
+          <Button icon={<DownloadIcon />} loading={exporting} disabled={!code} onClick={exportMd}>
+            导出数据
           </Button>
         </Space>
       </div>

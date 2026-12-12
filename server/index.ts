@@ -2,6 +2,7 @@ import "dotenv/config";
 import express, { type Request, type Response } from "express";
 import cors from "cors";
 import path from "path";
+import fs from "fs";
 import { fileURLToPath } from "url";
 import {
   db,
@@ -34,6 +35,7 @@ import type { WindToolHoldingResult } from "./windMcp.js";
 import { shiftDate, summarizeTradeDays, type TradeDaySummary } from "./tradeDay.js";
 import { runHousekeeperTurn, type AgentStreamEvent } from "./agent.js";
 import { runAnalyzerTurn } from "./myagent.js";
+import { stockAnalysisMarkdown, type StockAnalysisSection, type StockAnalysisPayload } from "./stockAnalysisMd.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1529,18 +1531,6 @@ windToolRoute("/api/wind-profile", windProfileSnapshotRepo, "stock_get_company_p
 
 // ---------- 个股分析 API ----------
 
-/** 个股分析的一个数据分区：key 为数据表名 */
-interface StockAnalysisSection {
-  key: string;
-  label: string;
-  date: string | null; // 实际命中的快照日期，无记录为 null
-  has_data: boolean;
-  data: unknown; // 快照 payload（已剔除 error 字段），无记录为 null
-  error: string | null; // 该次抓取时记录的错误
-  hint: string | null; // 无数据时的说明
-  fallback?: boolean; // 所选日期无快照，date 为库内最近一次快照的日期
-}
-
 type StockAnalysisSource = { key: string; label: string; repo: SnapshotRepo };
 
 // 第一步：按所选日期精确匹配（行情缓存 quote_cache 另行核对日期，见 quoteAnalysisSection；
@@ -1622,27 +1612,54 @@ app.get("/api/stock-analysis/holdings", (_req, res) => {
   res.json({ holdings: holdingRepo.list().map((r) => ({ code: r.code, name: r.name })) });
 });
 
-// 个股分析：汇总某只持仓在各快照表中的数据，只读本地库（不发起 westock / 万得 MCP 调用）。
-// 第一步 quote_cache / 资金流向按所选日期精确匹配，Wind 技术分析所选日期无快照时回退到库内最近一次；
-// 第二步其余研究类快照取库内最近日期
+/** 个股分析汇总：只读本地库（不发起 westock / 万得 MCP 调用），汇总与导出接口共用。
+ * 第一步 quote_cache / 资金流向按所选日期精确匹配，Wind 技术分析所选日期无快照时回退到库内最近一次；
+ * 第二步其余研究类快照取库内最近日期。持仓中不存在该证券返回 null */
+function stockAnalysisPayload(code: string, date: string): StockAnalysisPayload | null {
+  const holding = holdingRepo.getByCode(code);
+  if (!holding) return null;
+  return {
+    code: holding.code,
+    name: holding.name,
+    date,
+    exact: [
+      quoteAnalysisSection(code, date),
+      windTechnicalSection(code, date),
+      ...STOCK_ANALYSIS_EXACT.map((s) => toAnalysisSection(s, s.repo.getByCodeDate(code, date), "所选日期无快照")),
+    ],
+    latest: STOCK_ANALYSIS_LATEST.map((s) => toAnalysisSection(s, s.repo.getLatestByCode(code), "库内暂无该股票的快照")),
+  };
+}
+
+// 个股分析汇总（页面「汇总数据」）
 app.get("/api/stock-analysis", (req, res) => {
   try {
     const code = String(req.query.code ?? "").trim();
     const date = String(req.query.date ?? "").trim();
     if (!SNAP_DATE_RE.test(date)) return res.status(400).json({ error: "date 格式须为 YYYY-MM-DD" });
-    const holding = holdingRepo.getByCode(code);
-    if (!holding) return res.status(404).json({ error: "持仓中不存在该证券" });
-    res.json({
-      code: holding.code,
-      name: holding.name,
-      date,
-      exact: [
-        quoteAnalysisSection(code, date),
-        windTechnicalSection(code, date),
-        ...STOCK_ANALYSIS_EXACT.map((s) => toAnalysisSection(s, s.repo.getByCodeDate(code, date), "所选日期无快照")),
-      ],
-      latest: STOCK_ANALYSIS_LATEST.map((s) => toAnalysisSection(s, s.repo.getLatestByCode(code), "库内暂无该股票的快照")),
-    });
+    const payload = stockAnalysisPayload(code, date);
+    if (!payload) return res.status(404).json({ error: "持仓中不存在该证券" });
+    res.json(payload);
+  } catch (e: any) {
+    res.status(500).json({ error: String(e?.message ?? e) });
+  }
+});
+
+// 导出个股分析数据为 Markdown 文件：与汇总接口同源取数，写入 data/md/<股票名称><YYYYMMDD>.MD（同名覆盖）
+app.post("/api/stock-analysis/export", (req, res) => {
+  try {
+    const code = String(req.body?.code ?? "").trim();
+    const date = String(req.body?.date ?? "").trim();
+    if (!SNAP_DATE_RE.test(date)) return res.status(400).json({ error: "date 格式须为 YYYY-MM-DD" });
+    const payload = stockAnalysisPayload(code, date);
+    if (!payload) return res.status(404).json({ error: "持仓中不存在该证券" });
+    // 股票名称由用户录入：去掉路径分隔符与 Windows 不允许的字符，清空后退回证券代码
+    const safeName = payload.name.replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_").trim() || payload.code;
+    const file = `${safeName}${date.replace(/-/g, "")}.MD`;
+    const dir = path.join(__dirname, "..", "data", "md");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, file), stockAnalysisMarkdown(payload), "utf8");
+    res.json({ file, path: `data/md/${file}`, data: payload });
   } catch (e: any) {
     res.status(500).json({ error: String(e?.message ?? e) });
   }
