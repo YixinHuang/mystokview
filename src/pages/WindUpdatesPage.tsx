@@ -2,6 +2,7 @@ import { useCallback, useMemo, useState } from "react";
 import { Button, Dialog, MessagePlugin } from "tdesign-react";
 import WindToolPage from "../components/WindToolPage";
 import type { WindToolPageConfig } from "../components/WindToolPage";
+import MarkdownView from "../components/MarkdownView";
 
 const SECONDARY = "var(--td-text-color-secondary)";
 
@@ -33,6 +34,15 @@ const TWO_LINE_CLAMP = {
   overflow: "hidden",
 };
 
+/** 去掉 Markdown 标记并压成一行：行内截断摘要只放纯文本，近期事件等分组的正文是 Markdown */
+function plainText(text: string): string {
+  return text
+    .replace(/^[ \t]*(?:#{1,6}[ \t]+|>[ \t]?|[-*+][ \t]+)/gm, "") // 行首的标题/引用/列表标记
+    .replace(/\*\*([^*\n]+?)\*\*/g, "$1") // 加粗
+    .replace(/\s*\n\s*/g, " ") // 换行压成空格
+    .trim();
+}
+
 /** 单条动态行：标题/观点可点击弹窗查看全文，行内仅截断摘要（与「我的新闻」一致） */
 function UpdateItemRow({
   item,
@@ -43,10 +53,10 @@ function UpdateItemRow({
   groupLabel: string;
   onOpen: (item: Record<string, unknown>, groupLabel: string) => void;
 }) {
-  const primary = clamp(pick(item, ["title", "viewpoint", "abstract", "content"]) || "（无标题）", 90);
+  const primary = clamp(plainText(pick(item, ["title", "viewpoint", "abstract", "content"])) || "（无标题）", 90);
   const date = pick(item, ["time", "announcementDate", "date", "publishDate"]);
   const source = String(item.source ?? "").trim();
-  const abstract = pick(item, ["abstract", "content"]) || "";
+  const abstract = plainText(pick(item, ["abstract", "content"]));
 
   return (
     <div style={{ padding: "8px 0", borderBottom: "1px dashed var(--td-component-stroke)" }}>
@@ -109,6 +119,23 @@ function UpdatesView({
   );
 }
 
+/** Markdown 语法特征：行首块级标记（标题/引用/列表/代码块围栏/表格）或行内加粗 */
+const MARKDOWN_SYNTAX =
+  /(?:^|\n)[ \t]{0,3}(?:#{1,6}[ \t]|>|[-*+][ \t]+\S|\d{1,9}[.)][ \t]+\S|```|~~~)|(?:^|\n)[ \t]*\||\*\*[^*\n]+?\*\*/;
+
+function isMarkdown(text: string): boolean {
+  return MARKDOWN_SYNTAX.test(text);
+}
+
+/** 弹窗正文文本：Wind 对长正文返回 Markdown、对短摘要返回纯文本，按语法特征区分渲染 */
+function DetailText({ text }: { text: string }) {
+  return isMarkdown(text) ? (
+    <MarkdownView content={text} />
+  ) : (
+    <div className="report-detail-content">{text}</div>
+  );
+}
+
 /** 弹窗正文：摘要与正文分开呈现，全文不截断 */
 function DetailBody({ item }: { item: Record<string, unknown> }) {
   const abstract = pick(item, ["abstract"]).trim();
@@ -118,7 +145,7 @@ function DetailBody({ item }: { item: Record<string, unknown> }) {
       {abstract && (!content || abstract !== content) && (
         <div style={{ marginBottom: content ? 14 : 0, lineHeight: 1.85 }}>{abstract}</div>
       )}
-      {content && <div className="report-detail-content">{content}</div>}
+      {content && <DetailText text={content} />}
       {!content && !abstract && <div style={{ color: SECONDARY }}>（无正文内容）</div>}
     </div>
   );

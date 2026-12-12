@@ -2,9 +2,11 @@ import { memo, type ReactElement, type ReactNode } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkBreaks from "remark-breaks";
+import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
 
-// remarkGfm：表格等 GFM 语法；remarkBreaks：段落内单换行按换行显示（与改造前 pre-wrap 的表现一致）
-const remarkPlugins = [remarkGfm, remarkBreaks];
+// remarkGfm：表格等 GFM 语法；remarkBreaks：段落内单换行按换行显示（与改造前 pre-wrap 的表现一致）；
+// remarkCjkFriendly：紧贴汉字且内侧为标点的强调（如 以**“全面向C”**为核心）CommonMark 不识别，** 会原样露出并错位配对
+const remarkPlugins = [remarkGfm, remarkCjkFriendly, remarkBreaks];
 
 /** ReactNode 的纯文本（表格单元格内只有文本、strong、code 等行内节点） */
 function textOf(node: ReactNode): string {

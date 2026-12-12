@@ -25,6 +25,7 @@
     "react-dom": "^18.3.1",
     "react-markdown": "^10.1.0",
     "remark-breaks": "^4.0.0",
+    "remark-cjk-friendly": "^2.3.4",
     "remark-gfm": "^4.0.1",
     "tdesign-icons-react": "^0.3.5",
     "tdesign-react": "^1.11.0",
