@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { Layout, Menu } from "tdesign-react";
-import { WalletIcon, ChatBubbleIcon, ArticleIcon, ChartAnalyticsIcon, FlagIcon, Flag1Icon, BookIcon, MoneyIcon, CurrencyExchangeIcon, ArrowLeftRight1Icon, CloudIcon, DashboardIcon, CalendarEventIcon, ChartBarIcon, NotificationIcon, ChartLineData1Icon, UserCircleIcon, LightbulbIcon, AnalyticsIcon } from "tdesign-icons-react";
+import { WalletIcon, ChatBubbleIcon, ArticleIcon, ChartAnalyticsIcon, FlagIcon, Flag1Icon, BookIcon, MoneyIcon, CurrencyExchangeIcon, ArrowLeftRight1Icon, CloudIcon, DashboardIcon, CalendarEventIcon, ChartBarIcon, NotificationIcon, ChartLineData1Icon, UserCircleIcon, LightbulbIcon, AnalyticsIcon, TaskIcon } from "tdesign-icons-react";
 import HoldingsPage from "./pages/HoldingsPage";
+import BatchPage from "./pages/BatchPage";
 import ChatPage from "./pages/ChatPage";
 import StockAnalysisPage from "./pages/StockAnalysisPage";
 import AnalyzerPage from "./pages/AnalyzerPage";
@@ -35,7 +36,7 @@ export default function App() {
 
   return (
     <Layout style={{ height: "100vh" }}>
-      {/* 菜单项较多（19 项约 810px 高），矮视口下侧栏需可滚动，否则末尾菜单项被截掉。
+      {/* 菜单项较多（20 项约 850px 高），矮视口下侧栏需可滚动，否则末尾菜单项被截掉。
           overflowX 保持 hidden：TDesign 菜单自带 232px 最小宽度，本就超出 180px 侧栏并被内容区盖住 */}
       <Aside
         width="180px"
@@ -51,6 +52,9 @@ export default function App() {
         >
           <Menu.MenuItem value="holdings" icon={<WalletIcon />}>
             列表展示
+          </Menu.MenuItem>
+          <Menu.MenuItem value="batch" icon={<TaskIcon />}>
+            批量处理
           </Menu.MenuItem>
           <Menu.MenuItem value="news" icon={<ArticleIcon />}>
             我的新闻
@@ -113,6 +117,11 @@ export default function App() {
           {visited.has("holdings") && (
             <div style={{ display: page === "holdings" ? "block" : "none" }}>
               <HoldingsPage />
+            </div>
+          )}
+          {visited.has("batch") && (
+            <div style={{ display: page === "batch" ? "block" : "none" }}>
+              <BatchPage />
             </div>
           )}
           {visited.has("news") && (

@@ -1,5 +1,5 @@
 import "dotenv/config";
-import express, { type Request, type Response } from "express";
+import express, { type Request, type RequestHandler, type Response } from "express";
 import cors from "cors";
 import path from "path";
 import fs from "fs";
@@ -37,6 +37,7 @@ import { pickSnapshotLoadDate, shiftDate, summarizeTradeDates, summarizeTradeDay
 import { runHousekeeperTurn, type AgentStreamEvent } from "./agent.js";
 import { runAnalyzerTurn } from "./myagent.js";
 import { stockAnalysisMarkdown, type StockAnalysisSection, type StockAnalysisPayload } from "./stockAnalysisMd.js";
+import { batchStatus, callRoute, registerBatchGroups, startBatch, type BatchApp, type BatchGroup, type BatchGroupDef, type BatchRefreshOutcome } from "./batch.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -71,6 +72,12 @@ app.use((req, _res, next) => {
 });
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
+
+/** 注册 GET 路由并返回其处理函数：批量处理要在进程内复用各页面刷新按钮背后的处理函数（见「批量处理 API」） */
+function getRoute(path: string, handler: RequestHandler): RequestHandler {
+  app.get(path, handler);
+  return handler;
+}
 
 // 历史快照通用：?date= 合法性校验与快照日期（抓取当日）
 const SNAP_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -288,7 +295,7 @@ function newsFromSnapshot(rows: HoldingRow[], date: string | null, extra: Record
 // 每只持仓的最新一条新闻（westock news list，--type 2 仅新闻）。
 // ?date= 读该日本地快照；不带参数时按交易日规则读库或联机（见 snapshotLoadPlan）；
 // ?force=1（页面「刷新新闻」）强制实时抓取并按抓取当日落库
-app.get("/api/news", async (req, res) => {
+const newsRoute = getRoute("/api/news", async (req, res) => {
   try {
     const rows = holdingRepo.list();
     const queryDate = String(req.query.date ?? "").trim();
@@ -337,7 +344,7 @@ app.get("/api/news/detail", async (req, res) => {
 // 技术分析：每只持仓的最新技术指标（westock technical）+ 筹码成本（westock chip）+ 汇总评级。
 // ?date= 读该日历史快照（不查 westock）；不带参数时按交易日规则读库或联机（见 snapshotLoadPlan）；
 // ?force=1（页面「刷新分析」）强制实时抓取并按（代码, 指标日期）持久化
-app.get("/api/technical", async (req, res) => {
+const technicalRoute = getRoute("/api/technical", async (req, res) => {
   try {
     const rows = holdingRepo.list();
     const queryDate = String(req.query.date ?? "").trim();
@@ -400,7 +407,7 @@ app.get("/api/technical", async (req, res) => {
 // 一致预期：每只持仓的最新一致预期（westock consensus）+ 机构评级（westock rating）+ 股票评分（westock score）+ 汇总评级。
 // ?date= 读该日历史快照（不查 westock）；不带参数时按交易日规则读库或联机（见 snapshotLoadPlan）；
 // ?force=1（页面「刷新预期」）强制实时抓取并按抓取当日持久化
-app.get("/api/consensus", async (req, res) => {
+const consensusRoute = getRoute("/api/consensus", async (req, res) => {
   try {
     const rows = holdingRepo.list();
     const queryDate = String(req.query.date ?? "").trim();
@@ -482,7 +489,7 @@ app.get("/api/consensus", async (req, res) => {
 // 我的研报：每只持仓的最新研报列表（westock report list，每只默认最多 3 条）。
 // ?date= 读该日历史快照（不查 westock）；不带参数时按交易日规则读库或联机（见 snapshotLoadPlan）；
 // ?force=1（页面「刷新研报」）强制实时抓取并按抓取当日持久化
-app.get("/api/reports", async (req, res) => {
+const reportsRoute = getRoute("/api/reports", async (req, res) => {
   try {
     const rows = holdingRepo.list();
     const queryDate = String(req.query.date ?? "").trim();
@@ -546,7 +553,7 @@ app.get("/api/reports/detail", async (req, res) => {
 // + 卖空（fund short，港股）+ 南下持仓（fund south-holding，港股）。
 // ?date= 读该日历史快照（不查 westock）；不带参数时按交易日规则读库或联机（见 snapshotLoadPlan）；
 // ?force=1（页面「刷新资金」）强制实时抓取并按抓取当日持久化
-app.get("/api/fund-flow", async (req, res) => {
+const fundFlowRoute = getRoute("/api/fund-flow", async (req, res) => {
   try {
     const rows = holdingRepo.list();
     const queryDate = String(req.query.date ?? "").trim();
@@ -894,7 +901,7 @@ app.get("/api/wind-news", async (req, res) => {
 
 // Wind 一致预期：万得 MCP stock_get_company_earnings_estimate（机构一致预期/评级/盈利预测）。
 // 加载时优先读当日快照（缺失持仓才补抓）；force=1 强制全量实时抓取并更新当日快照；?date= 读历史
-app.get("/api/wind-consensus", async (req, res) => {
+const windConsensusRoute = getRoute("/api/wind-consensus", async (req, res) => {
   try {
     const rows = holdingRepo.list();
     const today = todayStr();
@@ -1011,6 +1018,7 @@ app.get("/api/wind-consensus", async (req, res) => {
       if (snapshots.length > 0) {
         windConsensusSnapshotRepo.upsertMany(snapshots);
       }
+      markFresh(res, rows, entries);
     } catch (e: any) {
       // fetchWindConsensus 仅在 Key 缺失时抛出
       configMissing = true;
@@ -1045,7 +1053,7 @@ app.get("/api/wind-consensus", async (req, res) => {
 
 // Wind 风险指标：万得 MCP get_risk_metrics（系统性风险/收益质量/波动与损失三类）。
 // 加载时优先读当日快照（缺失持仓才补抓）；force=1 强制全量实时抓取并更新当日快照；?date= 读历史
-app.get("/api/wind-risk", async (req, res) => {
+const windRiskRoute = getRoute("/api/wind-risk", async (req, res) => {
   try {
     const rows = holdingRepo.list();
     const today = todayStr();
@@ -1152,6 +1160,7 @@ app.get("/api/wind-risk", async (req, res) => {
       if (snapshots.length > 0) {
         windRiskSnapshotRepo.upsertMany(snapshots);
       }
+      markFresh(res, rows, entries);
     } catch (e: any) {
       // fetchWindRisk 仅在 Key 缺失时抛出
       configMissing = true;
@@ -1181,7 +1190,7 @@ app.get("/api/wind-risk", async (req, res) => {
 
 // Wind 事件：万得 MCP get_stock_events（再融资与并购/分红派息/股本与股东/治理与监管四类）。
 // 加载时优先读当日快照（缺失持仓才补抓）；force=1 强制全量实时抓取并更新当日快照；?date= 读历史
-app.get("/api/wind-events", async (req, res) => {
+const windEventsRoute = getRoute("/api/wind-events", async (req, res) => {
   try {
     const rows = holdingRepo.list();
     const today = todayStr();
@@ -1288,6 +1297,7 @@ app.get("/api/wind-events", async (req, res) => {
       if (snapshots.length > 0) {
         windEventsSnapshotRepo.upsertMany(snapshots);
       }
+      markFresh(res, rows, entries);
     } catch (e: any) {
       // fetchWindEvents 仅在 Key 缺失时抛出
       configMissing = true;
@@ -1317,7 +1327,7 @@ app.get("/api/wind-events", async (req, res) => {
 
 // Wind 资金流向：万得 MCP stock_get_money_flow_analysis（主力资金/融资融券/陆股通/成交活跃度等）。
 // ?date= 读该日历史快照；不带参数时按交易日规则读库或联机（见 snapshotLoadPlan）；?force=1（页面「刷新资金」）强制全量实时抓取并更新当日快照
-app.get("/api/wind-moneyflow", async (req, res) => {
+const windMoneyFlowRoute = getRoute("/api/wind-moneyflow", async (req, res) => {
   try {
     const rows = holdingRepo.list();
     const today = todayStr();
@@ -1361,6 +1371,7 @@ app.get("/api/wind-moneyflow", async (req, res) => {
       if (snapshots.length > 0) {
         windMoneyFlowSnapshotRepo.upsertMany(snapshots);
       }
+      markFresh(res, rows, entries);
     } catch (e: any) {
       // fetchWindMoneyFlow 仅在 Key 缺失时抛出
       configMissing = true;
@@ -1388,6 +1399,13 @@ app.get("/api/wind-moneyflow", async (req, res) => {
 });
 
 // Wind 通用工具路由工厂：最近日期优先快照（有数据不发起 MCP 调用）+ force=1 强制当日实时重抓 + ?date= 历史
+// 返回注册的处理函数，供批量处理在进程内调用
+
+/** 全量刷新抓取成功后，把本次的逐持仓结果挂到 res.locals（不进响应体），供批量处理判定结果。
+ * Wind 各路由响应里的 items 是合并了当日旧快照的视图，反映不了「本次」是否抓到 */
+function markFresh(res: Response, rows: HoldingRow[], entries: Map<string, { error: string | null }>) {
+  res.locals.batchFresh = rows.map((r) => ({ code: r.code, name: r.name, ...(entries.get(r.code) ?? { error: null }) }));
+}
 /** 单股票「单独刷新」的合并落库：当日记录优先、其余持仓从最近日期记录补底。
  * 该股票写入刚抓取的 payload；其他持仓若当日已有记录则保持不变，否则从最近日期记录复制补齐。 */
 function mergeSingleRefresh(repo: SnapshotRepo, code: string, today: string, payload: unknown) {
@@ -1418,7 +1436,7 @@ function windToolRoute(
       date: string
     ) => Promise<void>;
   }
-) {
+): RequestHandler {
   // 补充指标合并：postFetch 内部已按持仓兜底，这里仅防其外层抛错（如 Key 缺失）
   async function runPostFetch(
     entries: Map<string, WindToolHoldingResult>,
@@ -1432,7 +1450,7 @@ function windToolRoute(
       console.warn(`[wind] ${path} 补充指标失败:`, e?.message ?? e);
     }
   }
-  app.get(path, async (req, res) => {
+  const handler = getRoute(path, async (req, res) => {
     try {
       const rows = holdingRepo.list();
       const today = todayStr();
@@ -1541,6 +1559,7 @@ function windToolRoute(
         if (snapshots.length > 0) {
           repo.upsertMany(snapshots);
         }
+        markFresh(res, rows, entries);
       } catch (e: any) {
         // fetchWindToolData 仅在 Key 缺失时抛出
         configMissing = true;
@@ -1567,11 +1586,12 @@ function windToolRoute(
       res.status(500).json({ error: String(e?.message ?? e) });
     }
   });
+  return handler;
 }
 
-windToolRoute("/api/wind-valuation", windValuationSnapshotRepo, "stock_get_company_valuation");
-windToolRoute("/api/wind-updates", windUpdatesSnapshotRepo, "stock_get_company_updates");
-windToolRoute("/api/wind-technical", windTechnicalSnapshotRepo, "stock_get_technical_analysis", {
+const windValuationRoute = windToolRoute("/api/wind-valuation", windValuationSnapshotRepo, "stock_get_company_valuation");
+const windUpdatesRoute = windToolRoute("/api/wind-updates", windUpdatesSnapshotRepo, "stock_get_company_updates");
+const windTechnicalRoute = windToolRoute("/api/wind-technical", windTechnicalSnapshotRepo, "stock_get_technical_analysis", {
   // stock_get_technical_analysis 不含乖离率/心理线，从 get_stock_technicals（NL 问句）逐持仓补取，并入技术面数据
   async postFetch(entries, hs, date) {
     const extras = await fetchWindBiasPsy(hs, date);
@@ -1581,7 +1601,110 @@ windToolRoute("/api/wind-technical", windTechnicalSnapshotRepo, "stock_get_techn
     }
   },
 });
-windToolRoute("/api/wind-profile", windProfileSnapshotRepo, "stock_get_company_profile");
+const windProfileRoute = windToolRoute("/api/wind-profile", windProfileSnapshotRepo, "stock_get_company_profile");
+
+// ---------- 批量处理 API ----------
+
+/** 非空判断：null/undefined、空数组、无键对象都算空（Wind 工具返回的 data 形状因工具而异） */
+const nonEmpty = (v: unknown): boolean =>
+  v !== null && v !== undefined && (typeof v !== "object" || Object.keys(v).length > 0);
+
+/** Wind 快照路由的批量调用：KEY 列表全部冷却中时不再联网（失败的请求同样占 2 QPS 名额），直接判失败 */
+async function callWindRoute(route: RequestHandler) {
+  const exhausted = windKeysExhaustedNotice();
+  if (exhausted) throw new Error(exhausted);
+  return callRoute(route, { force: "1" });
+}
+
+/** westock 路由：实时抓取分支的响应 items 直接由本次抓取结果拼成，原样作为逐持仓结果 */
+const westockRefresh = (route: RequestHandler) => async (): Promise<BatchRefreshOutcome> => {
+  const { body } = await callRoute(route, { force: "1" });
+  return { holdings: body.items, error: body.error, authRequired: body.authRequired, authUrl: body.authUrl };
+};
+
+/** Wind 路由：逐持仓结果取路由挂在 res.locals 上的本次抓取结果（见 markFresh）；
+ * 没挂上说明根本没发起抓取（未配置 Key），全部按未抓到处理 */
+const windRefresh = (route: RequestHandler) => async (): Promise<BatchRefreshOutcome> => {
+  const { body, locals } = await callWindRoute(route);
+  return {
+    holdings:
+      locals.batchFresh ??
+      body.items.map((i: { code: string; name: string }) => ({ code: i.code, name: i.name, error: body.error ?? "本次未抓取到数据" })),
+    error: body.error,
+  };
+};
+
+// 三类批量处理各自包含的主应用。run 即对应页面刷新按钮的请求（force=1：实时抓取全部持仓并落库），
+// 结果由本次抓取的逐持仓数据判定（见 batch.ts 的 judgeApp）
+const batchGroups: Record<BatchGroup, BatchGroupDef> = {
+  free: {
+    label: "免费数据",
+    apps: [
+      { key: "news", label: "我的新闻", run: westockRefresh(newsRoute), hasData: (h) => !!h.news },
+      {
+        key: "technical",
+        label: "技术分析",
+        // 技术分析按指标日期存快照，快照日期取本次抓到的最新指标日期
+        run: async () => {
+          const r = await westockRefresh(technicalRoute)();
+          return { ...r, snapshotDate: r.holdings.map((h: any) => h.tech?.date).filter(Boolean).sort().pop() ?? null };
+        },
+        hasData: (h) => !!h.tech,
+      },
+      { key: "consensus", label: "一致预期", run: westockRefresh(consensusRoute), hasData: (h) => !!(h.consensus || h.rating || h.score) },
+      { key: "reports", label: "我的研报", run: westockRefresh(reportsRoute), hasData: (h) => h.reports?.length > 0 },
+      { key: "fund-flow", label: "资金流向", run: westockRefresh(fundFlowRoute), hasData: (h) => !!(h.flow || h.margin || h.north || h.short || h.south) },
+    ],
+  },
+  windtech: {
+    label: "Wind技术数据",
+    apps: [
+      { key: "wind-valuation", label: "Wind估值", run: windRefresh(windValuationRoute), hasData: (h) => nonEmpty(h.data) },
+      { key: "wind-updates", label: "Wind公司动态", run: windRefresh(windUpdatesRoute), hasData: (h) => nonEmpty(h.data) },
+      { key: "wind-technical", label: "Wind技术分析", run: windRefresh(windTechnicalRoute), hasData: (h) => nonEmpty(h.data) },
+      { key: "wind-moneyflow", label: "Wind资金流向", run: windRefresh(windMoneyFlowRoute), hasData: (h) => !!h.moneyflow },
+    ],
+  },
+  windbasic: {
+    label: "Wind基本面数据",
+    apps: [
+      { key: "wind-consensus", label: "Wind一致预期", run: windRefresh(windConsensusRoute), hasData: (h) => !!h.consensus },
+      { key: "wind-profile", label: "Wind公司画像", run: windRefresh(windProfileRoute), hasData: (h) => nonEmpty(h.data) },
+      { key: "wind-risk", label: "Wind风险指标", run: windRefresh(windRiskRoute), hasData: (h) => h.tables?.length > 0 },
+      { key: "wind-events", label: "Wind事件", run: windRefresh(windEventsRoute), hasData: (h) => h.tables?.length > 0 },
+    ],
+  },
+};
+registerBatchGroups(batchGroups);
+
+// 开始一个类别的批量处理：后台执行，立即返回当前状态；同一时间只跑一个类别
+app.post("/api/batch/refresh", (req, res) => {
+  const group = String(req.body?.group ?? "");
+  const def = batchGroups[group as BatchGroup];
+  // 按字符串取值可能命中原型上的成员（如 toString），须核对形状而不是只判真假
+  if (typeof def?.label !== "string" || !Array.isArray(def.apps)) {
+    return res.status(400).json({ error: "未知的批量处理类别" });
+  }
+  if (holdingRepo.list().length === 0) {
+    return res.status(400).json({ error: "暂无持仓，请先在「列表展示」页新增" });
+  }
+  if (group === "free" && !isWestockInstalled()) {
+    return res.status(400).json({ error: "未检测到 westock 命令行工具，请运行 `npm run setup` 查看安装与授权指引" });
+  }
+  // 与页面刷新按钮的 ?force=1 一致：KEY 列表全部冷却时清空冷却，充值后立即重试
+  if (group !== "free") resetWindKeysIfExhausted();
+  try {
+    startBatch(group as BatchGroup, def.label, def.apps, todayStr);
+    res.json(batchStatus());
+  } catch (e: any) {
+    res.status(409).json({ error: String(e?.message ?? e) });
+  }
+});
+
+// 批量处理进度：页面在任务执行期间轮询，running 为 null 表示当前没有任务在执行
+app.get("/api/batch/status", (_req, res) => {
+  res.json(batchStatus());
+});
 
 // ---------- 个股分析 API ----------
 

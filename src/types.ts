@@ -536,3 +536,45 @@ export interface StockAnalysisPayload {
   exact: StockAnalysisSection[];
   latest: StockAnalysisSection[];
 }
+
+/** 批量处理的类别：免费数据 / Wind技术数据 / Wind基本面数据 */
+export type BatchGroup = "free" | "windtech" | "windbasic";
+
+/** 一个主应用在某次批量处理中的结果：全部持仓抓到数据为 success，抓到一部分为 partial，一只都没有为 failed */
+export interface BatchAppResult {
+  key: string;
+  label: string;
+  state: "pending" | "running" | "success" | "partial" | "failed";
+  total: number; // 持仓数
+  ok: number; // 抓到数据的持仓数
+  detail: string[]; // 结果说明（已更新几只、未查到数据的持仓与原因等）
+  snapshotDate: string | null; // 本次写入的快照日期
+  authUrl: string | null; // westock 未授权时的授权链接
+  startedAt: string | null;
+  finishedAt: string | null;
+  durationMs: number | null;
+}
+
+/** 一个类别的一次批量处理 */
+export interface BatchJob {
+  group: BatchGroup;
+  label: string;
+  status: "running" | "done";
+  startedAt: string;
+  finishedAt: string | null;
+  results: BatchAppResult[];
+}
+
+/** 一个类别包含哪些主应用（未处理过时页面据此列出清单） */
+export interface BatchGroupInfo {
+  group: BatchGroup;
+  label: string;
+  apps: Array<{ key: string; label: string }>;
+}
+
+/** GET /api/batch/status：running 为执行中的类别；jobs 为各类别最近一次处理的结果（服务重启后清空） */
+export interface BatchStatus {
+  running: BatchGroup | null;
+  groups: BatchGroupInfo[];
+  jobs: Record<BatchGroup, BatchJob | null>;
+}
