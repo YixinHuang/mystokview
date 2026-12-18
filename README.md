@@ -114,7 +114,7 @@ npm run setup          # 等价于 bash scripts/check-prereqs.sh
 | `LLM_API_URL` | 空 | 智能分析引擎的 OpenAI 兼容 `chat/completions` 接口地址（完整地址或以 `/v1` 结尾的 base 地址均可，兼容旧拼写 `LLM_API_ULR`） |
 | `LLM_API_KEY` | 空 | 智能分析引擎的接口密钥 |
 | `LLM_MODEL_ID` | 空 | 智能分析引擎的模型 ID（如 `glm-4.7` / `deepseek-chat`） |
-| `WIND_API_KEY_LIST` | 空 | 可选。Wind（万得 MCP）的多个 API Key，以竖线分隔（如 `key1 \| key2`）。某个 Key 积分不足时自动切换到下一个重试；列表里的 Key 都不可用时，页面提示「已尝试当前配置的 KEY 列表均无法正常使用」，充值后点该页的刷新按钮即可重试。配置后优先于 `WIND_API_KEY` |
+| `WIND_API_KEY_LIST` | 空 | 可选。Wind（万得 MCP）的多个 API Key，以竖线分隔（如 `key1 \| key2`）。某个 Key 积分不足或认证失败（401）时自动切换到下一个重试；列表里的 Key 都不可用时，页面提示「已尝试当前配置的 KEY 列表均无法正常使用」，充值后点该页的刷新按钮即可重试。配置后优先于 `WIND_API_KEY` |
 | `WIND_API_KEY` | 空 | 可选。单个 Wind API Key；未配置时回退读 `~/.wind-aifinmarket/config` |
 
 ---

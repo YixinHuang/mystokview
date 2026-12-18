@@ -81,6 +81,19 @@ class WindCreditsError extends Error {
   }
 }
 
+/** 当前 Key 认证失败（HTTP 401，Key 过期或写错）：同样由客户端换下一个 Key 重发——
+ * 不切换的话，失效 Key 排在列表前面时后面的可用 Key 永远轮不到 */
+class WindAuthError extends Error {
+  constructor() {
+    super("万得 MCP 认证失败");
+    this.name = "WindAuthError";
+  }
+}
+
+/** 当前 Key 不可用（积分不足 / 认证失败），应由 rpc 换下一个 Key 重发 */
+const isKeyUnavailable = (e: unknown): e is WindCreditsError | WindAuthError =>
+  e instanceof WindCreditsError || e instanceof WindAuthError;
+
 /** 文本是万得的积分不足提示时返回 WindCreditsError，否则返回 null */
 function creditsError(text: unknown): WindCreditsError | null {
   const t = String(text ?? "").trim();
@@ -106,11 +119,11 @@ export class WindKeysExhaustedError extends Error {
   }
 }
 
-// 单个 Key 报积分不足后的冷却时长：冷却内不再拿它发请求（失败的请求同样占 2 QPS 限流名额），
+// 单个 Key 积分不足或认证失败后的冷却时长：冷却内不再拿它发请求（失败的请求同样占 2 QPS 限流名额），
 // 到期自动重新纳入尝试，充值后不必重启服务
 const KEY_COOLDOWN_MS = 10 * 60_000;
 
-/** 万得 Key 池：记住哪些 Key 积分不足（冷却中），每次调用取「当前该用的 Key」。 */
+/** 万得 Key 池：记住哪些 Key 不可用（积分不足 / 认证失败，冷却中），每次调用取「当前该用的 Key」。 */
 class WindKeyPool {
   private readonly blockedUntil = new Map<string, number>();
   private cursor = 0; // 上次用到的 Key 下标：换过 Key 后从它往后找，不回头再撞前面欠费的 Key
@@ -130,7 +143,7 @@ class WindKeyPool {
     return null;
   }
 
-  /** 记下某 Key 积分不足；返回是否首次记录（并发的几个请求常同时撞上同一个 Key，日志只打一次） */
+  /** 记下某 Key 不可用及原因；返回是否首次记录（并发的几个请求常同时撞上同一个 Key，日志只打一次） */
   block(key: string, reason: string): boolean {
     const first = (this.blockedUntil.get(key) ?? 0) <= Date.now();
     this.blockedUntil.set(key, Date.now() + KEY_COOLDOWN_MS);
@@ -190,7 +203,7 @@ export class WindMCPClient {
     });
     const text = await resp.text();
     if (resp.status === 401) {
-      throw new Error("万得 MCP 认证失败，请检查 WIND_API_KEY");
+      throw new WindAuthError();
     }
     if (!resp.ok) throw creditsError(bodyMessage(text)) ?? new Error(`万得 MCP 请求失败：HTTP ${resp.status}`);
 
@@ -227,7 +240,7 @@ export class WindMCPClient {
     return payload.result;
   }
 
-  /** 发送请求并经 read 提取结果；当前 Key 积分不足时换列表里的下一个 Key 重发同一条请求，其余错误原样上抛。 */
+  /** 发送请求并经 read 提取结果；当前 Key 积分不足或认证失败时换列表里的下一个 Key 重发同一条请求，其余错误原样上抛。 */
   private async rpc<T>(method: string, params: Record<string, unknown>, read: (result: any) => T): Promise<T> {
     // 万得 MCP 全局限流（跨服务/实例共享）：QPS ≤ 2，避免触发套餐「每秒请求频率超过限制」。
     // 名额要排在取 Key 之前：排队期间同批请求可能已判定某个 Key 欠费，先取 Key 会多白发一次请求
@@ -238,9 +251,14 @@ export class WindMCPClient {
       try {
         return read(await this.send(apiKey, method, params));
       } catch (e) {
-        if (!(e instanceof WindCreditsError)) throw e;
-        if (windKeys.block(apiKey, e.message)) {
-          console.warn(`[wind] 第 ${loadWindApiKeys().indexOf(apiKey) + 1} 个 Key 积分不足，切换到 KEY 列表中的下一个 Key 重试`);
+        if (!isKeyUnavailable(e)) throw e;
+        // 日志与统一提示只打序号，不带 Key 本身
+        const index = loadWindApiKeys().indexOf(apiKey) + 1;
+        const auth = e instanceof WindAuthError;
+        // 认证失败的原因带上序号：全部 Key 都不可用时，统一提示里能看出是哪一个
+        const reason = auth ? `第 ${index} 个 Key 认证失败（HTTP 401）` : e.message;
+        if (windKeys.block(apiKey, reason)) {
+          console.warn(`[wind] 第 ${index} 个 Key ${auth ? "认证失败（HTTP 401）" : "积分不足"}，切换到 KEY 列表中的下一个 Key 重试`);
         }
       }
     }
