@@ -37,6 +37,7 @@ import { pickSnapshotLoadDate, shiftDate, summarizeTradeDates, summarizeTradeDay
 import { runHousekeeperTurn, type AgentStreamEvent } from "./agent.js";
 import { runAnalyzerTurn } from "./myagent.js";
 import { stockAnalysisMarkdown, type StockAnalysisSection, type StockAnalysisPayload } from "./stockAnalysisMd.js";
+import { holdingsMarkdown } from "./holdingsMd.js";
 import { batchStatus, callRoute, registerBatchGroups, startBatch, type BatchApp, type BatchGroup, type BatchGroupDef, type BatchRefreshOutcome } from "./batch.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -240,6 +241,19 @@ app.delete("/api/holdings/:code", (req, res) => {
   if (!before) return res.status(404).json({ error: "持仓不存在" });
   holdingRepo.remove(req.params.code);
   res.json({ success: true, deleted: before });
+});
+
+// 导出持仓明细为 Markdown 文件：只读本地库（不查行情），写入 data/持仓数据<YYYYMMDD>.MD（同名覆盖）
+app.post("/api/holdings/export", (_req, res) => {
+  try {
+    const date = localDate();
+    const rows = holdingRepo.list();
+    const file = `持仓数据${date.replace(/-/g, "")}.MD`;
+    fs.writeFileSync(path.join(__dirname, "..", "data", file), holdingsMarkdown(rows, date), "utf8");
+    res.json({ file, path: `data/${file}`, count: rows.length });
+  } catch (e: any) {
+    res.status(500).json({ error: String(e?.message ?? e) });
+  }
 });
 
 // ---------- 行情 API ----------
