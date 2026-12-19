@@ -193,7 +193,8 @@ export default function AnalyzerPage() {
         </Space>
       </div>
 
-      <SnapshotDateTags dates={availableDates} selected={selectedDate} onPick={pickDate} />
+      {/* 对话日期不是快照表记录：不套用 14 个 / 90 天抽稀，只展示最近 10 天 */}
+      <SnapshotDateTags dates={availableDates} selected={selectedDate} onPick={pickDate} limit={10} />
 
       <Card
         bordered

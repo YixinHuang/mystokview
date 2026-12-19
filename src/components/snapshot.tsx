@@ -27,21 +27,52 @@ export function SnapshotDatePicker({
   );
 }
 
-/** 已有快照日期的快速跳转标签行（无数据时不渲染） */
+/** 历史快照日期标签的数量上限与抽稀窗口（自然日） */
+const TAG_MAX = 14;
+const TAG_WINDOW_DAYS = 90;
+
+function fmtLocalDate(d: Date): string {
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+/** 日期字符串加减天数（按本地时间，避免 UTC 解析把日期挤偏） */
+function shiftDate(date: string, days: number): string {
+  const [y, m, d] = date.split("-").map(Number);
+  return fmtLocalDate(new Date(y, m - 1, d + days));
+}
+
+/** 历史快照日期标签里实际展示的日期（dates 为库内全部快照日期，降序）：不超过 14 个全部展示；
+ * 超过则取最近 90 天内的记录按序号等距抽到 14 个（最近一天与窗口内最早一天都保留），最近 90 天一条都没有时退回最近 14 条。
+ * 只管标签展示：接口的 availableDates 与后端读库 / 联机判定仍用完整日期列表 */
+export function pickSnapshotTags(dates: string[], today: string): string[] {
+  if (dates.length <= TAG_MAX) return dates;
+  const floor = shiftDate(today, -TAG_WINDOW_DAYS);
+  const recent = dates.filter((d) => d >= floor);
+  const pool = recent.length > 0 ? recent : dates.slice(0, TAG_MAX);
+  if (pool.length <= TAG_MAX) return pool;
+  return Array.from({ length: TAG_MAX }, (_, k) => pool[Math.round((k * (pool.length - 1)) / (TAG_MAX - 1))]);
+}
+
+/** 已有快照日期的快速跳转标签行（无数据时不渲染）。默认经 pickSnapshotTags 抽稀；
+ * limit 用于日期不是快照表记录的页面：不抽稀，只取最近 limit 条（如智能分析的对话日期） */
 export function SnapshotDateTags({
   dates,
   selected,
   onPick,
+  limit,
 }: {
   dates: string[];
   selected: string | null;
   onPick: (d: string | null) => void;
+  limit?: number;
 }) {
   if (dates.length === 0) return null;
+  const shown = limit !== undefined ? dates.slice(0, limit) : pickSnapshotTags(dates, fmtLocalDate(new Date()));
   return (
     <div style={{ marginBottom: 12, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
       <span style={{ fontSize: 12, color: "var(--td-text-color-secondary)" }}>历史快照：</span>
-      {dates.map((d) => (
+      {shown.map((d) => (
         <Tag
           key={d}
           variant={d === selected ? "dark" : "outline"}
