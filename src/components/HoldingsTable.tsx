@@ -203,7 +203,6 @@ export default function HoldingsTable({ holdings, summary, onPatch, onRemove }: 
           onConfirm={async () => {
             try {
               await onRemove(row.code);
-              MessagePlugin.success("已删除");
             } catch (e: any) {
               MessagePlugin.error(e.message ?? "删除失败");
             }

@@ -245,10 +245,14 @@ app.patch("/api/holdings/:code", (req, res) => {
 });
 
 app.delete("/api/holdings/:code", (req, res) => {
-  const before = holdingRepo.getByCode(req.params.code);
-  if (!before) return res.status(404).json({ error: "持仓不存在" });
-  holdingRepo.remove(req.params.code);
-  res.json({ success: true, deleted: before });
+  try {
+    const before = holdingRepo.getByCode(req.params.code);
+    if (!before) return res.status(404).json({ error: "持仓不存在" });
+    holdingRepo.remove(req.params.code);
+    res.json({ success: true, deleted: before });
+  } catch (e: any) {
+    res.status(500).json({ error: String(e?.message ?? e) });
+  }
 });
 
 // 导出持仓明细为 Markdown 文件：只读本地库（不查行情），写入 data/持仓数据<YYYYMMDD>.MD（同名覆盖）
@@ -764,6 +768,12 @@ function windReadError(items: Array<{ error?: string | null }>): string | null {
   return `快照中存在 ${errors.length} 只持仓抓取失败：${summary}`;
 }
 
+/** Wind 路由连接探测失败提示：底层 formatWindFetchError 已带中文前缀时直接透出，避免出现「万得 MCP 连接失败：万得 MCP 无法连接」叠词 */
+function wrapWindConnectError(e: any): string {
+  const msg = String(e?.message ?? e);
+  return msg.startsWith("万得 MCP") || msg.startsWith("已尝试当前配置的 KEY") ? msg : `万得 MCP 连接失败：${msg}`;
+}
+
 // Wind 新闻：万得 MCP（get_financial_news + get_company_announcements）。
 // 加载时优先读当日快照（缺失持仓才补抓）；force=1 强制全量实时抓取并更新当日快照；?date= 读历史
 app.get("/api/wind-news", async (req, res) => {
@@ -828,7 +838,7 @@ app.get("/api/wind-news", async (req, res) => {
           availableDates: dates,
           configMissing: false,
           refreshed: { code: target.code, noData: true },
-          error: `万得 MCP 连接失败：${e?.message ?? e}`,
+          error: wrapWindConnectError(e),
         });
       }
       const entries = await fetchWindNews(client, [{ code: target.code, name: target.name }]);
@@ -918,7 +928,7 @@ app.get("/api/wind-news", async (req, res) => {
         const tools = await client.listTools();
         console.log(`[wind] MCP 工具: ${tools.map((t) => t.name).join(", ")}`);
       } catch (e: any) {
-        topError = `万得 MCP 连接失败：${e?.message ?? e}`;
+        topError = wrapWindConnectError(e);
       }
       if (!topError) {
         try {
@@ -999,14 +1009,13 @@ const windConsensusRoute = getRoute("/api/wind-consensus", async (req, res) => {
       if (!target) return res.status(404).json({ error: "持仓中不存在该证券" });
       let payload: unknown = null;
       let fetchError: string | null = null;
-      let perError: string | null = null;
       let configMissing = false;
       try {
         const entries = await fetchWindConsensus([{ code: target.code, name: target.name }]);
         const e = entries.get(target.code);
         payload = e?.consensus ? { consensus: e.consensus, error: e.error ?? "" } : null;
-        // 无数据时透传 per-holding 错误（积分不足/限频等），供前端具体提示
-        perError = payload ? null : e?.error ?? null;
+        // 透传 per-holding 错误（部分失败或无数据时均供前端具体提示）
+        fetchError = e?.error ?? null;
       } catch (e: any) {
         // fetchWindConsensus 仅在 Key 缺失时抛出
         configMissing = true;
@@ -1028,7 +1037,7 @@ const windConsensusRoute = getRoute("/api/wind-consensus", async (req, res) => {
         availableDates: dates,
         configMissing,
         refreshed: { code: target.code, noData: payload === null },
-        error: payload !== null ? null : fetchError ?? perError,
+        error: fetchError,
       });
     }
 
@@ -1128,14 +1137,13 @@ const windRiskRoute = getRoute("/api/wind-risk", async (req, res) => {
       if (!target) return res.status(404).json({ error: "持仓中不存在该证券" });
       let payload: unknown = null;
       let fetchError: string | null = null;
-      let perError: string | null = null;
       let configMissing = false;
       try {
         const entries = await fetchWindRisk([{ code: target.code, name: target.name }]);
         const e = entries.get(target.code);
         payload = e?.tables?.length ? { tables: e.tables, error: e.error ?? "" } : null;
-        // 无数据时透传 per-holding 错误（积分不足/限频等），供前端具体提示
-        perError = payload ? null : e?.error ?? null;
+        // 透传 per-holding 错误（部分分类失败或无数据时均供前端具体提示）
+        fetchError = e?.error ?? null;
       } catch (e: any) {
         // fetchWindRisk 仅在 Key 缺失时抛出
         configMissing = true;
@@ -1161,7 +1169,7 @@ const windRiskRoute = getRoute("/api/wind-risk", async (req, res) => {
         availableDates: dates,
         configMissing,
         refreshed: { code: target.code, noData: payload === null },
-        error: payload !== null ? null : fetchError ?? perError,
+        error: fetchError,
       });
     }
 
@@ -1268,14 +1276,13 @@ const windEventsRoute = getRoute("/api/wind-events", async (req, res) => {
       if (!target) return res.status(404).json({ error: "持仓中不存在该证券" });
       let payload: unknown = null;
       let fetchError: string | null = null;
-      let perError: string | null = null;
       let configMissing = false;
       try {
         const entries = await fetchWindEvents([{ code: target.code, name: target.name }]);
         const e = entries.get(target.code);
         payload = e?.tables?.length ? { tables: e.tables, error: e.error ?? "" } : null;
-        // 无数据时透传 per-holding 错误（积分不足/限频等），供前端具体提示
-        perError = payload ? null : e?.error ?? null;
+        // 透传 per-holding 错误（部分分类失败或无数据时均供前端具体提示）
+        fetchError = e?.error ?? null;
       } catch (e: any) {
         // fetchWindEvents 仅在 Key 缺失时抛出
         configMissing = true;
@@ -1301,7 +1308,7 @@ const windEventsRoute = getRoute("/api/wind-events", async (req, res) => {
         availableDates: dates,
         configMissing,
         refreshed: { code: target.code, noData: payload === null },
-        error: payload !== null ? null : fetchError ?? perError,
+        error: fetchError,
       });
     }
 
@@ -1538,15 +1545,14 @@ function windToolRoute(
         if (!target) return res.status(404).json({ error: "持仓中不存在该证券" });
         let payload: unknown = null;
         let fetchError: string | null = null;
-        let perError: string | null = null;
         let configMissing = false;
         try {
           const entries = await fetchWindToolData([{ code: target.code, name: target.name }], tool);
           await runPostFetch(entries, [{ code: target.code, name: target.name }], today);
           const e = entries.get(target.code);
           payload = e?.data != null ? { data: e.data, error: e.error ?? "" } : null;
-          // 无数据时透传 per-holding 错误（积分不足/限频等），供前端具体提示
-          perError = payload ? null : e?.error ?? null;
+          // 透传 per-holding 错误（部分失败或无数据时均供前端具体提示）
+          fetchError = e?.error ?? null;
         } catch (e: any) {
           // fetchWindToolData 仅在 Key 缺失时抛出
           configMissing = true;
@@ -1571,7 +1577,7 @@ function windToolRoute(
           availableDates: dates,
           configMissing,
           refreshed: { code: target.code, noData: payload === null },
-          error: payload !== null ? null : fetchError ?? perError,
+          error: fetchError,
         });
       }
 

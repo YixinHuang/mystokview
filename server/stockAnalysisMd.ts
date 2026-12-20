@@ -17,7 +17,7 @@ export interface StockAnalysisSection {
   data: unknown; // 快照 payload（已剔除 error 字段），无记录为 null
   error: string | null; // 该次抓取时记录的错误
   hint: string | null; // 无数据时的说明
-  fallback?: boolean; // 所选日期无快照，date 为库内最近一次快照的日期
+  fallback?: boolean; // 所选日期无快照，date 为不晚于所选日期的最近一次快照的日期
 }
 
 /** 个股分析汇总结果：exact 按所选日期精确匹配，latest 取库内最近日期的快照 */
@@ -276,7 +276,7 @@ export function stockAnalysisMarkdown(p: StockAnalysisPayload, exportedAt: Date 
     for (const s of sections) {
       blockTitle(out, `${s.label}（${s.key}）`, 3, "");
       if (s.has_data) {
-        keyValue(out, "", "快照日期", s.fallback ? `${s.date}（所选日期无快照，展示库内最近一次快照）` : s.date);
+        keyValue(out, "", "快照日期", s.fallback ? `${s.date}（所选日期无快照，展示不晚于所选日期的最近一次快照）` : s.date);
       }
       if (s.error) {
         startBlock(out);
@@ -292,7 +292,7 @@ export function stockAnalysisMarkdown(p: StockAnalysisPayload, exportedAt: Date 
       }
     }
   };
-  group(`按所选日期（${p.date}）`, "Wind 技术分析所选日期无快照时，取该股票在库内最近一次快照", p.exact);
+  group(`按所选日期（${p.date}）`, "Wind 技术分析所选日期无快照时，取不晚于所选日期的最近一次快照", p.exact);
   group("按库内最近日期", "各数据表取该股票在库中最近一次快照，日期见各分区", p.latest);
   return out.join("\n").replace(/\n+$/, "\n");
 }

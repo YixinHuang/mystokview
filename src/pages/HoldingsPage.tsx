@@ -86,6 +86,7 @@ export default function HoldingsPage() {
       if (!r.ok) throw new Error(j.error ?? "删除失败");
       const err = await refresh(true);
       if (err) MessagePlugin.warning(`已删除，但刷新持仓列表失败：${err}`);
+      else MessagePlugin.success("已删除");
     },
     [refresh]
   );
