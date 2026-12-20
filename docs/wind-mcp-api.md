@@ -12,11 +12,12 @@
 
 - 协议：JSON-RPC 2.0 over HTTP POST（`method: "tools/call"` / `"tools/list"`）
 - 响应：`text/event-stream`（SSE，事件按空行分隔、多行 `data:` 拼接）或普通 JSON，由客户端自动判别
-- 鉴权：`Authorization: Bearer <WIND_API_KEY>`
-- Key 读取顺序：环境变量 `WIND_API_KEY` > `~/.wind-aifinmarket/config` 中的 `WIND_API_KEY=` 行
+- 鉴权：`Authorization: Bearer <KEY>`
+- Key 读取顺序：优先读环境变量 `WIND_API_KEY_LIST`（多个 Key 以 `|` 分隔，去空去重，按列表顺序尝试）；未配置时退化为单个 Key——环境变量 `WIND_API_KEY` > `~/.wind-aifinmarket/config` 中的 `WIND_API_KEY=` 行
+- Key 池自动切换（`WindKeyPool`）：工具返回「积分余额不足」或 HTTP 401（认证失败）时，将该 Key 冷却 10 分钟（`KEY_COOLDOWN_MS`）并自动换列表下一个 Key 重发同一条请求（日志仅打序号，不打印 Key 明文）；全部 Key 均处于冷却态时抛 `WindKeysExhaustedError`，提示「已尝试当前配置的 KEY 列表（共 N 个）均无法正常使用：{原因}」，且后续调用不再联网；Wind 页面点击刷新（`?force=1`）或批量处理启动 Wind 类别时自动清空冷却回到列表首个 Key 重试
 - 超时：单请求 60s（`AbortSignal.timeout(60_000)`）
-- 全局限流：所有 Wind MCP 调用共享一个 2 QPS 滑动窗口限流器（`WindMCPClient.limiter`），避免触发套餐「每秒请求频率超过限制」
-- 工具返回约定：`tools/call` 的 `result.content[0].text` 是 JSON 字符串，客户端解析为对象；若返回纯文本错误（积分不足、限频、「没找到数据」等）则原文抛出，由调用方按 per-holding error 透传
+- 全局限流：所有 Wind MCP 调用共享一个 2 QPS 滑动窗口限流器（`WindMCPClient.limiter`，取名额排在取 Key 之前），避免触发套餐「每秒请求频率超过限制」
+- 工具返回约定：`tools/call` 的 `result.content[0].text` 是 JSON 字符串，客户端解析为对象；积分不足或 HTTP 401 触发换 Key，其余纯文本错误（限频、超时、网络失败等）不触发换 Key，由调用方按 per-holding `error` 透传并经 `summarizeWindErrors` 汇总至顶层 `error`；风险/事件问法返回「没找到数据」时静默跳过该分类
 
 ### 1.2 三个服务端点
 
@@ -46,21 +47,21 @@
 | `date` | string \| null | 本次视图的数据日期；实时抓取成功时为 `null`，读库时为快照日期 |
 | `fromDb` | boolean | 数据是否来自本地 SQLite 快照（而非本次实时抓取） |
 | `snapshotDate` | string | 实际展示的快照日期 |
-| `isHistorical` | boolean | 展示的是否为历史日期数据（true 时前端显示橙色历史提示）。注：wind-moneyflow 无此字段 |
+| `isHistorical` | boolean | 展示的是否为历史日期数据（true 时前端显示橙色历史提示）。注：`wind-moneyflow` 读库分支另带 `isTradingDay`（见 `src/types.ts` 的 `SnapshotLoadFlags`） |
 | `availableDates` | string[] | 该路由快照表已有的全部日期（降序），供前端日期选择器 |
-| `configMissing` | boolean | 是否因缺少 WIND_API_KEY 而未发起抓取 |
+| `configMissing` | boolean | 是否因缺少万得 API Key（`WIND_API_KEY_LIST` / `WIND_API_KEY` / `~/.wind-aifinmarket/config`）而未发起抓取 |
 | `refreshed` | `{code, noData}` | 仅「单股票单独刷新」（`?code=`）响应携带；`noData=true` 表示该股当日无数据 |
-| `error` | string \| null | 顶层错误（Key 缺失、MCP 连接失败等）；per-holding 错误在 item 内 |
+| `error` | string \| null | 顶层错误（Key 缺失、KEY 列表全部不可用、MCP 连接失败，或全量刷新时的全部/部分失败汇总）；per-holding 错误在 item 内 |
 
-通用查询参数（所有 wind 路由支持）：
+通用查询参数（除 `/api/wind-moneyflow` 不支持 `?code=` 外，其余 8 个 Wind 路由均支持）：
 
 | 参数 | 说明 |
 |---|---|
 | `?date=YYYY-MM-DD` | 读指定日期的历史快照（不发起 MCP 调用） |
-| `?code=sh600519` | 仅实时抓取这一只持仓（单独刷新），合并落库 |
-| `?force=1` | 强制全量实时抓取当日数据并合并更新当日快照 |
+| `?code=sh600519` | 仅实时抓取这一只持仓（单独刷新），合并落库（`/api/wind-moneyflow` 不支持） |
+| `?force=1` | 强制全量实时抓取当日数据并合并更新当日快照（全部 Key 冷却中时自动清空冷却重试） |
 
-数据存储：各路由结果按 `(code, date)` 主键存入对应快照表（`data/portfolio.db`），合并写（新 payload 的 null/空字段保留旧值）。
+数据存储：各路由结果按 `(code, date)` 主键存入对应快照表并采用合并写（新 payload 的 null/空字段保留旧值）：`wind_news` / `wind_events` / `wind_valuation` / `wind_updates` / `wind_profile` 存主库 `data/portfolio.db`，`wind_consensus` / `wind_risk` / `wind_moneyflow` / `wind_technical` 存独立库 `data/winddata.db`。
 
 ---
 
@@ -202,7 +203,7 @@
 | `基金机构持仓` | `报告期`、`字段: string[4]`、`最近5日: any[10][4]` |
 | `十大流通股东变化` | `字段: string[5]`、`最近5日: any[4][5]` |
 
-注：该路由为「当日优先」逻辑（无参数加载时当日快照已存在则直接读库，缺失持仓才补抓），不适用最近日期优先三规则。
+注：该路由按交易日规则决定读库还是联机（非交易日、或交易日且库内已有当日快照时直接读库；联机抓取一律全量，不做单只补抓），不适用最近日期优先三规则，也不支持 `?code=` 单独刷新。
 
 ### 5.3 stock_get_company_valuation（估值）
 
@@ -273,10 +274,11 @@
 
 | 场景 | 应用行为 |
 |---|---|
-| 缺少 WIND_API_KEY | `configMissing: true`，`error` 给出配置指引，不发起 MCP 调用 |
+| 缺少万得 API Key | `configMissing: true`，`error` 给出配置指引，不发起 MCP 调用 |
 | MCP 连接失败（`tools/list` 探测） | 顶层 `error` 为「万得 MCP 连接失败：…」；wind-news 单刷路径返回最近日期快照视图 |
-| 认证失败（HTTP 401） | 该 Key 冷却 10 分钟并自动换 KEY 列表下一个重试；全部不可用时给统一提示 |
-| 积分不足/限频等纯文本错误 | `callTool` 原文抛出，按 per-holding `error` 透传（不落库/不覆盖旧快照） |
+| 认证失败（HTTP 401） | 该 Key 冷却 10 分钟并自动换 `WIND_API_KEY_LIST` 下一个重试（日志仅打序号）；全部 Key 均不可用时返回统一提示（含各 Key 序号与原因），页面点击刷新（`?force=1`）清空冷却重试 |
+| 积分余额不足 | 同上，该 Key 冷却 10 分钟并自动切换下一个 Key 重试；全部不可用时返回统一提示，充值后点刷新（`?force=1`）立即生效 |
+| 限频 / 网络超时等其它错误 | 不触发换 Key；`callTool` 包装为「万得工具返回错误：…」按 per-holding `error` 透传（合并写不覆盖旧数据），全量刷新时由 `summarizeWindErrors` 汇总至顶层 `error`，前端给出失败提示且不更新「上次刷新」时间 |
 | 某问法「没找到数据」 | 风险/事件工具静默跳过该分类；其余工具该持仓无数据 |
 | 技术指标缺失列（如新上市股 MA_250） | 解析为 `null`（非 NaN），前端格式化判空显示 `--` |
 
@@ -284,7 +286,8 @@
 
 | 变量 | 说明 |
 |---|---|
-| `WIND_API_KEY` | 万得 API Key（缺失时回退 `~/.wind-aifinmarket/config`） |
+| `WIND_API_KEY_LIST` | 万得 API Key 列表（多个 Key 以 `\|` 分隔，按顺序尝试；401 或积分不足自动切换，优先于单个 `WIND_API_KEY`） |
+| `WIND_API_KEY` | 单个万得 API Key（未配置 `WIND_API_KEY_LIST` 时生效；均缺失时回退 `~/.wind-aifinmarket/config`） |
 | `WIND_MCP_ENDPOINT` | 金融文档服务地址（可选，默认见 1.2） |
 | `WIND_STOCK_RESEARCH_ENDPOINT` | 股票研究服务地址（可选） |
 | `WIND_STOCK_DATA_ENDPOINT` | 股票数据服务地址（可选） |

@@ -147,7 +147,11 @@ function judgeApp(
   if (nodata.length > 0) detail.push(`未查到数据（${nodata.length} 只）：${names(nodata)}`);
   if (errors.length > 0) {
     const messages = [...new Set(errors.map((e) => e.message))];
-    if (messages.length === 1 && messages[0] === clip(topError)) detail.push(`${errors.length} 只持仓报错（原因见上）`);
+    // 顶层原因（如「全部刷新失败（N 只）：原因」或未配置 Key）与逐持仓报错同文案时不再重复打印
+    const topRepeated =
+      messages.length === 1 &&
+      (messages[0] === clip(topError) || (topError.length > 0 && clip(topError).endsWith(`：${messages[0]}`)));
+    if (topRepeated) detail.push(`${errors.length} 只持仓报错（原因见上）`);
     else if (messages.length === 1) {
       // 报错持仓不多时点名便于对照；整批都报同一条时只给条数
       const who = errors.length <= 3 ? `${names(errors)}：` : "";

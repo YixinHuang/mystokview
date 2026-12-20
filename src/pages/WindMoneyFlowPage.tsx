@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Button, Card, Space, Tag, MessagePlugin } from "tdesign-react";
 import { RefreshIcon } from "tdesign-icons-react";
-import { SnapshotDatePicker, SnapshotDateTags, SnapshotStatus, SnapshotEmptyNotice } from "../components/snapshot";
+import { SnapshotDatePicker, SnapshotDateTags, SnapshotStatus, SnapshotEmptyNotice, windRefreshState, type RefreshStatus } from "../components/snapshot";
 import type { WindMoneyFlowEntry, WindMoneyFlowPayload } from "../types";
 
 /** 分块渲染顺序：用户关注的三个板块置前 */
@@ -75,6 +75,11 @@ function MoneyFlowRow({ entry }: { entry: WindMoneyFlowEntry }) {
       </div>
       {m ? (
         <div>
+          {entry.error && (
+            <div style={{ fontSize: 12, color: "var(--td-error-color-6)", marginBottom: 6 }}>
+              最近抓取失败：{entry.error}
+            </div>
+          )}
           {Object.entries(m.sections)
             .sort(([a], [b]) => {
               const ia = SECTION_ORDER.indexOf(a);
@@ -105,6 +110,7 @@ export default function WindMoneyFlowPage() {
   const [data, setData] = useState<WindMoneyFlowPayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [lastRefresh, setLastRefresh] = useState("");
+  const [refreshStatus, setRefreshStatus] = useState<RefreshStatus>("ok");
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const dateRef = useRef<string | null>(null);
   const seqRef = useRef(0);
@@ -123,16 +129,21 @@ export default function WindMoneyFlowPage() {
       const r = await fetch(url);
       const j = await r.json();
       if (!r.ok) throw new Error(j.error ?? "请求失败");
-      if (j.error) MessagePlugin.warning(j.error);
       if (mounted.current && seq === seqRef.current) {
+        const state = windRefreshState(j);
+        if (j.error) MessagePlugin.warning(j.error);
+        else if (state !== "ok" && !j.configMissing) MessagePlugin.warning("部分持仓刷新失败，请查看下方详情");
         setData(j);
         if (force) {
-          // 强刷成功即回到当日视图，清空日期选择（否则副标题仍停留在历史快照提示）
+          // 强刷即回到当日视图，清空日期选择（否则副标题仍停留在历史快照提示）
           dateRef.current = null;
           setSelectedDate(null);
         }
         if (!j.fromDb) {
-          setLastRefresh(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
+          setRefreshStatus(state);
+          if (state === "ok") {
+            setLastRefresh(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
+          }
         }
       }
     } catch (e: any) {
@@ -164,7 +175,13 @@ export default function WindMoneyFlowPage() {
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
         <div>
           <h2 style={{ margin: 0 }}>Wind 资金流向</h2>
-          <SnapshotStatus selectedDate={selectedDate} data={data} lastRefresh={lastRefresh} refreshLabel="刷新资金" />
+          <SnapshotStatus
+            selectedDate={selectedDate}
+            data={data}
+            lastRefresh={lastRefresh}
+            refreshLabel="刷新资金"
+            refreshStatus={refreshStatus}
+          />
         </div>
         <Space>
           <SnapshotDatePicker value={selectedDate} onChange={pickDate} />
@@ -201,7 +218,7 @@ export default function WindMoneyFlowPage() {
       )}
 
       {data && !data.configMissing && data.error && (
-        <Alert theme="error" style={{ marginBottom: 16 }} title="万得 MCP 调用失败" message={data.error} />
+        <Alert theme="error" style={{ marginBottom: 16 }} title="万得 MCP 刷新失败" message={data.error} />
       )}
 
       {data && (

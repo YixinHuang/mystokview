@@ -719,6 +719,27 @@ app.get("/api/block-margin", async (req, res) => {
   }
 });
 
+/** 汇总 Wind 全量刷新中本次逐持仓的抓取错误，作为顶层 error 透出给前端提示（避免逐持仓失败时顶层 error 为 null） */
+function summarizeWindErrors(
+  rows: HoldingRow[],
+  entries: Map<string, { error: string | null }>
+): string | null {
+  const errors: string[] = [];
+  for (const r of rows) {
+    const err = entries.get(r.code)?.error?.trim();
+    if (err) errors.push(err);
+  }
+  if (errors.length === 0) return null;
+  const unique = [...new Set(errors)];
+  const allFailed = errors.length === rows.length;
+  if (allFailed && unique.length === 1) {
+    return `全部刷新失败（${errors.length} 只）：${unique[0]}`;
+  }
+  const summary =
+    unique.length === 1 ? unique[0] : unique.slice(0, 3).join("；") + (unique.length > 3 ? " 等" : "");
+  return `${allFailed ? "全部" : "部分"}刷新失败（${errors.length}/${rows.length} 只）：${summary}`;
+}
+
 // Wind 新闻：万得 MCP（get_financial_news + get_company_announcements）。
 // 加载时优先读当日快照（缺失持仓才补抓）；force=1 强制全量实时抓取并更新当日快照；?date= 读历史
 app.get("/api/wind-news", async (req, res) => {
@@ -731,7 +752,7 @@ app.get("/api/wind-news", async (req, res) => {
       return res.json({
         items: rows.map((r) => {
           const p = snaps.get(r.code);
-          return { code: r.code, name: r.name, news: p?.news ?? [], announcements: p?.announcements ?? [] };
+          return { code: r.code, name: r.name, news: p?.news ?? [], announcements: p?.announcements ?? [], error: p?.error || null };
         }),
         date: queryDate,
         fromDb: true,
@@ -774,7 +795,7 @@ app.get("/api/wind-news", async (req, res) => {
         return res.json({
           items: rows.map((r) => {
             const p = snaps.get(r.code);
-            return { code: r.code, name: r.name, news: p?.news ?? [], announcements: p?.announcements ?? [], error: p?.error ?? null };
+            return { code: r.code, name: r.name, news: p?.news ?? [], announcements: p?.announcements ?? [], error: p?.error || null };
           }),
           date: latest,
           fromDb: dates.length > 0,
@@ -800,7 +821,7 @@ app.get("/api/wind-news", async (req, res) => {
         return res.json({
           items: rows.map((r) => {
             const p = snaps.get(r.code);
-            return { code: r.code, name: r.name, news: p?.news ?? [], announcements: p?.announcements ?? [], error: p?.error ?? null };
+            return { code: r.code, name: r.name, news: p?.news ?? [], announcements: p?.announcements ?? [], error: p?.error || null };
           }),
           date: latest,
           fromDb: dates.length > 0,
@@ -814,13 +835,13 @@ app.get("/api/wind-news", async (req, res) => {
       }
 
       // 合并落库：该股票写入刚抓取的数据，当日已有记录的其他股票保持不变，无当日记录的从最近日期补底
-      mergeSingleRefresh(windNewsSnapshotRepo, target.code, today, { news: freshNews, announcements: freshAnn });
+      mergeSingleRefresh(windNewsSnapshotRepo, target.code, today, { news: freshNews, announcements: freshAnn, error: freshErr ?? "" });
 
       const snaps = windNewsSnapshotRepo.getByDate(today);
       return res.json({
         items: rows.map((r) => {
           const p = snaps.get(r.code);
-          return { code: r.code, name: r.name, news: p?.news ?? [], announcements: p?.announcements ?? [] };
+          return { code: r.code, name: r.name, news: p?.news ?? [], announcements: p?.announcements ?? [], error: p?.error || null };
         }),
         date: today,
         fromDb: true,
@@ -829,7 +850,7 @@ app.get("/api/wind-news", async (req, res) => {
         availableDates: windNewsSnapshotRepo.listDates(),
         configMissing: false,
         refreshed: { code: target.code, noData: false },
-        error: null,
+        error: freshErr,
       });
     }
 
@@ -844,7 +865,7 @@ app.get("/api/wind-news", async (req, res) => {
         return res.json({
           items: rows.map((r) => {
             const p = snaps.get(r.code);
-            return { code: r.code, name: r.name, news: p?.news ?? [], announcements: p?.announcements ?? [], error: p?.error ?? null };
+            return { code: r.code, name: r.name, news: p?.news ?? [], announcements: p?.announcements ?? [], error: p?.error || null };
           }),
           date: latest,
           fromDb: true,
@@ -860,6 +881,7 @@ app.get("/api/wind-news", async (req, res) => {
     // 规则 2/3：库里无数据（或强制刷新）→ 实时抓取当日数据并落库（有当日行则合并更新，无则新建）
     let configMissing = false;
     let topError: string | null = null;
+    let entries: Awaited<ReturnType<typeof fetchWindNews>> | null = null;
     const apiKey = loadWindApiKey();
     if (!apiKey) {
       configMissing = true;
@@ -875,16 +897,17 @@ app.get("/api/wind-news", async (req, res) => {
       }
       if (!topError) {
         try {
-          const entries = await fetchWindNews(
+          entries = await fetchWindNews(
             client,
             rows.map((r) => ({ code: r.code, name: r.name }))
           );
+          const prevToday = windNewsSnapshotRepo.getByDate(today);
           const snapshots = rows
             .map((r) => {
-              const e = entries.get(r.code);
-          return { code: r.code, date: today, payload: { news: e?.news ?? [], announcements: e?.announcements ?? [], error: e?.error ?? "" } };
-        })
-        .filter((s) => s.payload.news.length > 0 || s.payload.announcements.length > 0 || s.payload.error);
+              const e = entries!.get(r.code);
+              return { code: r.code, date: today, payload: { news: e?.news ?? [], announcements: e?.announcements ?? [], error: e?.error ?? "" } };
+            })
+            .filter((s) => s.payload.news.length > 0 || s.payload.announcements.length > 0 || s.payload.error || prevToday.get(s.code)?.error);
           if (snapshots.length > 0) windNewsSnapshotRepo.upsertMany(snapshots);
         } catch (e: any) {
           topError = String(e?.message ?? e);
@@ -895,7 +918,7 @@ app.get("/api/wind-news", async (req, res) => {
     const snaps = configMissing ? new Map<string, any>() : windNewsSnapshotRepo.getByDate(today);
     const items = rows.map((r) => {
       const p = snaps.get(r.code);
-      return { code: r.code, name: r.name, news: p?.news ?? [], announcements: p?.announcements ?? [] };
+      return { code: r.code, name: r.name, news: p?.news ?? [], announcements: p?.announcements ?? [], error: p?.error || null };
     });
     res.json({
       items,
@@ -905,8 +928,8 @@ app.get("/api/wind-news", async (req, res) => {
       isHistorical: false,
       availableDates: windNewsSnapshotRepo.listDates(),
       configMissing,
-      // KEY 列表全部积分不足时改用统一提示（此时各持仓的 error 是同一条消息）
-      error: windKeysExhaustedNotice() ?? topError,
+      // KEY 列表全部不可用时改用统一提示；其次取顶层错误或本次逐持仓失败汇总
+      error: windKeysExhaustedNotice() ?? topError ?? (entries ? summarizeWindErrors(rows, entries) : null),
     });
   } catch (e: any) {
     res.status(500).json({ error: String(e?.message ?? e) });
@@ -929,7 +952,7 @@ const windConsensusRoute = getRoute("/api/wind-consensus", async (req, res) => {
             code: r.code,
             name: r.name,
             consensus: p?.consensus ?? null,
-            error: p?.error ?? null,
+            error: p?.error || null,
           };
         }),
         date: queryDate,
@@ -971,7 +994,7 @@ const windConsensusRoute = getRoute("/api/wind-consensus", async (req, res) => {
       const snaps = windConsensusSnapshotRepo.getByDate(viewDate);
       const items = rows.map((r) => {
         const p = snaps.get(r.code);
-        return { code: r.code, name: r.name, consensus: p?.consensus ?? null, error: p?.error ?? null };
+        return { code: r.code, name: r.name, consensus: p?.consensus ?? null, error: p?.error || null };
       });
       return res.json({
         items,
@@ -1001,7 +1024,7 @@ const windConsensusRoute = getRoute("/api/wind-consensus", async (req, res) => {
               code: r.code,
               name: r.name,
               consensus: p?.consensus ?? null,
-              error: p?.error ?? null,
+              error: p?.error || null,
             };
           }),
           date: latest,
@@ -1018,17 +1041,20 @@ const windConsensusRoute = getRoute("/api/wind-consensus", async (req, res) => {
     // 规则 2/3：库里无数据（或强制刷新）→ 实时抓取当日数据并落库（有当日行则合并更新，无则新建）
     let configMissing = false;
     let topError: string | null = null;
+    let entries: Awaited<ReturnType<typeof fetchWindConsensus>> | null = null;
     try {
-      const entries = await fetchWindConsensus(
+      entries = await fetchWindConsensus(
         rows.map((r) => ({ code: r.code, name: r.name }))
       );
       // payload 附带 per-holding 错误（空串表示无错误，可覆盖旧错误）；抓取失败仅存错误不清数据（合并写保留旧 consensus）
+      // 若当日已有旧错误记录且本次未报错（即便确认无数据），也写回空 error 以免残留过期报错
+      const prevToday = windConsensusSnapshotRepo.getByDate(today);
       const snapshots = rows
         .map((r) => {
-          const e = entries.get(r.code);
+          const e = entries!.get(r.code);
           return { code: r.code, date: today, payload: { consensus: e?.consensus ?? null, error: e?.error ?? "" } };
         })
-        .filter((s) => s.payload.consensus || s.payload.error);
+        .filter((s) => s.payload.consensus || s.payload.error || prevToday.get(s.code)?.error);
       if (snapshots.length > 0) {
         windConsensusSnapshotRepo.upsertMany(snapshots);
       }
@@ -1046,7 +1072,7 @@ const windConsensusRoute = getRoute("/api/wind-consensus", async (req, res) => {
         code: r.code,
         name: r.name,
         consensus: p?.consensus ?? null,
-        error: p?.error ?? null,
+        error: p?.error || null,
       };
     });
     res.json({
@@ -1057,8 +1083,8 @@ const windConsensusRoute = getRoute("/api/wind-consensus", async (req, res) => {
       isHistorical: false,
       availableDates: windConsensusSnapshotRepo.listDates(),
       configMissing,
-      // KEY 列表全部积分不足时改用统一提示（此时各持仓的 error 是同一条消息）
-      error: windKeysExhaustedNotice() ?? topError,
+      // KEY 列表全部不可用时改用统一提示；其次取顶层错误或本次逐持仓失败汇总
+      error: windKeysExhaustedNotice() ?? topError ?? (entries ? summarizeWindErrors(rows, entries) : null),
     });
   } catch (e: any) {
     res.status(500).json({ error: String(e?.message ?? e) });
@@ -1077,7 +1103,7 @@ const windRiskRoute = getRoute("/api/wind-risk", async (req, res) => {
       return res.json({
         items: rows.map((r) => {
           const p = snaps.get(r.code);
-          return { code: r.code, name: r.name, tables: p?.tables ?? [], error: p?.error ?? null };
+          return { code: r.code, name: r.name, tables: p?.tables ?? [], error: p?.error || null };
         }),
         date: queryDate,
         fromDb: true,
@@ -1118,7 +1144,7 @@ const windRiskRoute = getRoute("/api/wind-risk", async (req, res) => {
       const snaps = windRiskSnapshotRepo.getByDate(viewDate);
       const items = rows.map((r) => {
         const p = snaps.get(r.code);
-        return { code: r.code, name: r.name, tables: p?.tables ?? [], error: p?.error ?? null };
+        return { code: r.code, name: r.name, tables: p?.tables ?? [], error: p?.error || null };
       });
       return res.json({
         items,
@@ -1144,7 +1170,7 @@ const windRiskRoute = getRoute("/api/wind-risk", async (req, res) => {
         return res.json({
           items: rows.map((r) => {
             const p = snaps.get(r.code);
-            return { code: r.code, name: r.name, tables: p?.tables ?? [], error: p?.error ?? null };
+            return { code: r.code, name: r.name, tables: p?.tables ?? [], error: p?.error || null };
           }),
           date: latest,
           fromDb: true,
@@ -1160,17 +1186,19 @@ const windRiskRoute = getRoute("/api/wind-risk", async (req, res) => {
     // 规则 2/3：库里无数据（或强制刷新）→ 实时抓取当日数据并落库（有当日行则合并更新，无则新建）
     let configMissing = false;
     let topError: string | null = null;
+    let entries: Awaited<ReturnType<typeof fetchWindRisk>> | null = null;
     try {
-      const entries = await fetchWindRisk(
+      entries = await fetchWindRisk(
         rows.map((r) => ({ code: r.code, name: r.name }))
       );
       // payload 附带 per-holding 错误（空串表示无错误，可覆盖旧错误）；抓取失败仅存错误不清数据（合并写保留旧 tables）
+      const prevToday = windRiskSnapshotRepo.getByDate(today);
       const snapshots = rows
         .map((r) => {
-          const e = entries.get(r.code);
+          const e = entries!.get(r.code);
           return { code: r.code, date: today, payload: { tables: e?.tables ?? [], error: e?.error ?? "" } };
         })
-        .filter((s) => s.payload.tables.length > 0 || s.payload.error);
+        .filter((s) => s.payload.tables.length > 0 || s.payload.error || prevToday.get(s.code)?.error);
       if (snapshots.length > 0) {
         windRiskSnapshotRepo.upsertMany(snapshots);
       }
@@ -1184,7 +1212,7 @@ const windRiskRoute = getRoute("/api/wind-risk", async (req, res) => {
     const snaps = windRiskSnapshotRepo.getByDate(today);
     const items = rows.map((r) => {
       const p = snaps.get(r.code);
-      return { code: r.code, name: r.name, tables: p?.tables ?? [], error: p?.error ?? null };
+      return { code: r.code, name: r.name, tables: p?.tables ?? [], error: p?.error || null };
     });
     res.json({
       items,
@@ -1194,8 +1222,8 @@ const windRiskRoute = getRoute("/api/wind-risk", async (req, res) => {
       isHistorical: false,
       availableDates: windRiskSnapshotRepo.listDates(),
       configMissing,
-      // KEY 列表全部积分不足时改用统一提示（此时各持仓的 error 是同一条消息）
-      error: windKeysExhaustedNotice() ?? topError,
+      // KEY 列表全部不可用时改用统一提示；其次取顶层错误或本次逐持仓失败汇总
+      error: windKeysExhaustedNotice() ?? topError ?? (entries ? summarizeWindErrors(rows, entries) : null),
     });
   } catch (e: any) {
     res.status(500).json({ error: String(e?.message ?? e) });
@@ -1214,7 +1242,7 @@ const windEventsRoute = getRoute("/api/wind-events", async (req, res) => {
       return res.json({
         items: rows.map((r) => {
           const p = snaps.get(r.code);
-          return { code: r.code, name: r.name, tables: p?.tables ?? [], error: p?.error ?? null };
+          return { code: r.code, name: r.name, tables: p?.tables ?? [], error: p?.error || null };
         }),
         date: queryDate,
         fromDb: true,
@@ -1255,7 +1283,7 @@ const windEventsRoute = getRoute("/api/wind-events", async (req, res) => {
       const snaps = windEventsSnapshotRepo.getByDate(viewDate);
       const items = rows.map((r) => {
         const p = snaps.get(r.code);
-        return { code: r.code, name: r.name, tables: p?.tables ?? [], error: p?.error ?? null };
+        return { code: r.code, name: r.name, tables: p?.tables ?? [], error: p?.error || null };
       });
       return res.json({
         items,
@@ -1281,7 +1309,7 @@ const windEventsRoute = getRoute("/api/wind-events", async (req, res) => {
         return res.json({
           items: rows.map((r) => {
             const p = snaps.get(r.code);
-            return { code: r.code, name: r.name, tables: p?.tables ?? [], error: p?.error ?? null };
+            return { code: r.code, name: r.name, tables: p?.tables ?? [], error: p?.error || null };
           }),
           date: latest,
           fromDb: true,
@@ -1297,17 +1325,19 @@ const windEventsRoute = getRoute("/api/wind-events", async (req, res) => {
     // 规则 2/3：库里无数据（或强制刷新）→ 实时抓取当日数据并落库（有当日行则合并更新，无则新建）
     let configMissing = false;
     let topError: string | null = null;
+    let entries: Awaited<ReturnType<typeof fetchWindEvents>> | null = null;
     try {
-      const entries = await fetchWindEvents(
+      entries = await fetchWindEvents(
         rows.map((r) => ({ code: r.code, name: r.name }))
       );
       // payload 附带 per-holding 错误（空串表示无错误，可覆盖旧错误）；抓取失败仅存错误不清数据（合并写保留旧 tables）
+      const prevToday = windEventsSnapshotRepo.getByDate(today);
       const snapshots = rows
         .map((r) => {
-          const e = entries.get(r.code);
+          const e = entries!.get(r.code);
           return { code: r.code, date: today, payload: { tables: e?.tables ?? [], error: e?.error ?? "" } };
         })
-        .filter((s) => s.payload.tables.length > 0 || s.payload.error);
+        .filter((s) => s.payload.tables.length > 0 || s.payload.error || prevToday.get(s.code)?.error);
       if (snapshots.length > 0) {
         windEventsSnapshotRepo.upsertMany(snapshots);
       }
@@ -1321,7 +1351,7 @@ const windEventsRoute = getRoute("/api/wind-events", async (req, res) => {
     const snaps = windEventsSnapshotRepo.getByDate(today);
     const items = rows.map((r) => {
       const p = snaps.get(r.code);
-      return { code: r.code, name: r.name, tables: p?.tables ?? [], error: p?.error ?? null };
+      return { code: r.code, name: r.name, tables: p?.tables ?? [], error: p?.error || null };
     });
     res.json({
       items,
@@ -1331,8 +1361,8 @@ const windEventsRoute = getRoute("/api/wind-events", async (req, res) => {
       isHistorical: false,
       availableDates: windEventsSnapshotRepo.listDates(),
       configMissing,
-      // KEY 列表全部积分不足时改用统一提示（此时各持仓的 error 是同一条消息）
-      error: windKeysExhaustedNotice() ?? topError,
+      // KEY 列表全部不可用时改用统一提示；其次取顶层错误或本次逐持仓失败汇总
+      error: windKeysExhaustedNotice() ?? topError ?? (entries ? summarizeWindErrors(rows, entries) : null),
     });
   } catch (e: any) {
     res.status(500).json({ error: String(e?.message ?? e) });
@@ -1353,7 +1383,7 @@ const windMoneyFlowRoute = getRoute("/api/wind-moneyflow", async (req, res) => {
       return {
         items: rows.map((r) => {
           const p = snaps?.get(r.code);
-          return { code: r.code, name: r.name, moneyflow: p?.moneyflow ?? null, error: p?.error ?? null };
+          return { code: r.code, name: r.name, moneyflow: p?.moneyflow ?? null, error: p?.error || null };
         }),
         date,
         fromDb: true,
@@ -1372,13 +1402,14 @@ const windMoneyFlowRoute = getRoute("/api/wind-moneyflow", async (req, res) => {
 
     let configMissing = false;
     let topError: string | null = null;
+    let entries: Awaited<ReturnType<typeof fetchWindMoneyFlow>> | null = null;
     try {
-      const entries = await fetchWindMoneyFlow(rows.map((r) => ({ code: r.code, name: r.name })));
+      entries = await fetchWindMoneyFlow(rows.map((r) => ({ code: r.code, name: r.name })));
       // 负缓存：确认无数据（无错误）的持仓也落当日空标记行；
       // per-holding 错误（限频等）不落库，下次点「刷新资金」时重试
       const snapshots = rows
         .map((r) => {
-          const e = entries.get(r.code);
+          const e = entries!.get(r.code);
           return { code: r.code, date: today, payload: { moneyflow: e?.moneyflow ?? null, error: e?.error ?? "" } };
         })
         .filter((s) => s.payload.moneyflow || !s.payload.error);
@@ -1395,7 +1426,9 @@ const windMoneyFlowRoute = getRoute("/api/wind-moneyflow", async (req, res) => {
     const snaps = windMoneyFlowSnapshotRepo.getByDate(today); // 重读合并后的当日快照
     const items = rows.map((r) => {
       const p = snaps.get(r.code);
-      return { code: r.code, name: r.name, moneyflow: p?.moneyflow ?? null, error: p?.error ?? null };
+      // 负缓存不落库 per-holding 错误，但本次响应需透出本次抓取错误供前端行内提示
+      const freshErr = entries?.get(r.code)?.error || null;
+      return { code: r.code, name: r.name, moneyflow: p?.moneyflow ?? null, error: freshErr || p?.error || null };
     });
     res.json({
       items,
@@ -1404,8 +1437,8 @@ const windMoneyFlowRoute = getRoute("/api/wind-moneyflow", async (req, res) => {
       snapshotDate: today,
       availableDates: windMoneyFlowSnapshotRepo.listDates(),
       configMissing,
-      // KEY 列表全部积分不足时改用统一提示（此时各持仓的 error 是同一条消息）
-      error: windKeysExhaustedNotice() ?? topError,
+      // KEY 列表全部不可用时改用统一提示；其次取顶层错误或本次逐持仓失败汇总
+      error: windKeysExhaustedNotice() ?? topError ?? (entries ? summarizeWindErrors(rows, entries) : null),
     });
   } catch (e: any) {
     res.status(500).json({ error: String(e?.message ?? e) });
@@ -1476,7 +1509,7 @@ function windToolRoute(
         return res.json({
           items: rows.map((r) => {
             const p = snaps.get(r.code);
-            return { code: r.code, name: r.name, data: p?.data ?? null, error: p?.error ?? null };
+            return { code: r.code, name: r.name, data: p?.data ?? null, error: p?.error || null };
           }),
           date: queryDate,
           fromDb: true,
@@ -1517,7 +1550,7 @@ function windToolRoute(
         const snaps = repo.getByDate(viewDate);
         const items = rows.map((r) => {
           const p = snaps.get(r.code);
-          return { code: r.code, name: r.name, data: p?.data ?? null, error: p?.error ?? null };
+          return { code: r.code, name: r.name, data: p?.data ?? null, error: p?.error || null };
         });
         return res.json({
           items,
@@ -1542,7 +1575,7 @@ function windToolRoute(
         return res.json({
           items: rows.map((r) => {
             const p = snaps.get(r.code);
-            return { code: r.code, name: r.name, data: p?.data ?? null, error: p?.error ?? null };
+            return { code: r.code, name: r.name, data: p?.data ?? null, error: p?.error || null };
           }),
           date: latest,
           fromDb: true,
@@ -1557,19 +1590,21 @@ function windToolRoute(
       // 规则 2：库里无任何数据 → 实时抓取当日数据并落库
       let configMissing = false;
       let topError: string | null = null;
+      let entries: Map<string, WindToolHoldingResult> | null = null;
       try {
-        const entries = await fetchWindToolData(
+        entries = await fetchWindToolData(
           rows.map((r) => ({ code: r.code, name: r.name })),
           tool
         );
         await runPostFetch(entries, rows.map((r) => ({ code: r.code, name: r.name })), today);
         // payload 附带 per-holding 错误（空串表示无错误，可覆盖旧错误）；抓取失败仅存错误不清数据（合并写保留旧 data）
+        const prevToday = repo.getByDate(today);
         const snapshots = rows
           .map((r) => {
-            const e = entries.get(r.code);
+            const e = entries!.get(r.code);
             return { code: r.code, date: today, payload: { data: e?.data ?? null, error: e?.error ?? "" } };
           })
-          .filter((s) => s.payload.data != null || s.payload.error);
+          .filter((s) => s.payload.data != null || s.payload.error || prevToday.get(s.code)?.error);
         if (snapshots.length > 0) {
           repo.upsertMany(snapshots);
         }
@@ -1583,7 +1618,7 @@ function windToolRoute(
       const snaps = repo.getByDate(today);
       const items = rows.map((r) => {
         const p = snaps.get(r.code);
-        return { code: r.code, name: r.name, data: p?.data ?? null, error: p?.error ?? null };
+        return { code: r.code, name: r.name, data: p?.data ?? null, error: p?.error || null };
       });
       res.json({
         items,
@@ -1593,8 +1628,8 @@ function windToolRoute(
         isHistorical: false,
         availableDates: repo.listDates(),
         configMissing,
-        // KEY 列表全部积分不足时改用统一提示（此时各持仓的 error 是同一条消息）
-        error: windKeysExhaustedNotice() ?? topError,
+        // KEY 列表全部不可用时改用统一提示；其次取顶层错误或本次逐持仓失败汇总
+        error: windKeysExhaustedNotice() ?? topError ?? (entries ? summarizeWindErrors(rows, entries) : null),
       });
     } catch (e: any) {
       res.status(500).json({ error: String(e?.message ?? e) });
@@ -1912,7 +1947,11 @@ app.get("/api/trade-calendar", async (_req, res) => {
 // 校验 → SSE 头 → 读历史并落库用户消息 → 逐事件转发 → 落库 assistant 消息
 function chatSseRoute(
   path: string,
-  runner: (message: string, history: Array<{ role: string; content: string }>) => AsyncIterable<AgentStreamEvent>,
+  runner: (
+    message: string,
+    history: Array<{ role: string; content: string }>,
+    signal?: AbortSignal
+  ) => AsyncIterable<AgentStreamEvent>,
   // text 事件的拼接语义：CodeBuddy 产出块级段落（事件间补换行）；自研引擎产出 token 级增量（换行已含在增量里，原样拼接）
   textSep = "\n",
   // 自定义 history 处理器（智能分析按日期回看，见 analyzerHistory）；缺省为最近 50 条
@@ -1937,13 +1976,21 @@ function chatSseRoute(
         Connection: "keep-alive",
         "X-Accel-Buffering": "no",
       });
+      res.flushHeaders?.();
       const send = (data: unknown) => res.write(`data: ${JSON.stringify(data)}\n\n`);
-      // 客户端断开即中断生成循环（引擎最多 15 轮工具调用，不为已断开的连接继续跑）。
+      // 客户端断开即中断生成循环并取消上游请求（引擎最多 15 轮工具调用，不为已断开的连接继续跑或空等 180s 超时）。
       // 注意不能用 req.on("close")——现代 Node 里它在请求体读完时即触发（并非连接断开），
       // 会把 clientGone 立即置真导致 SSE 一个事件都发不出；res 的 close 配合 writableEnded 才是断开判定
       let clientGone = false;
-      res.on("close", () => { if (!res.writableEnded) clientGone = true; });
-      res.on("error", () => { clientGone = true; });
+      const clientAbort = new AbortController();
+      const markGone = () => {
+        if (!clientGone) {
+          clientGone = true;
+          clientAbort.abort();
+        }
+      };
+      res.on("close", () => { if (!res.writableEnded) markGone(); });
+      res.on("error", markGone);
 
       const history = chatRepo.history(sid);
       chatRepo.add(sid, "user", message);
@@ -1951,15 +1998,17 @@ function chatSseRoute(
       let assistantText = "";
       const toolNames: string[] = [];
       try {
-        for await (const ev of runner(message, history)) {
-          if (clientGone) break;
-          if (ev.type === "text" && ev.text) assistantText += ev.text + textSep;
-          if (ev.type === "tool" && ev.toolName) toolNames.push(ev.toolName);
-          send(ev);
-          if (ev.type === "done" || ev.type === "error") break;
+        if (!clientGone) {
+          for await (const ev of runner(message, history, clientAbort.signal)) {
+            if (clientGone) break;
+            if (ev.type === "text" && ev.text) assistantText += ev.text + textSep;
+            if (ev.type === "tool" && ev.toolName) toolNames.push(ev.toolName);
+            send(ev);
+            if (ev.type === "done" || ev.type === "error") break;
+          }
         }
       } catch (e: any) {
-        send({ type: "error", error: String(e?.message ?? e) });
+        if (!clientGone) send({ type: "error", error: String(e?.message ?? e) });
       }
       if (assistantText.trim() || toolNames.length > 0) {
         chatRepo.add(sid, "assistant", assistantText.trim(), toolNames);

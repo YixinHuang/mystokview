@@ -87,18 +87,63 @@ export function SnapshotDateTags({
   );
 }
 
+export type RefreshStatus = "ok" | "partial" | "failed";
+
+/** 根据 Wind 路由响应判定本次实时刷新状态：只有无任何失败才返回 "ok"（允许更新「上次刷新」） */
+export function windRefreshState(j: {
+  configMissing?: boolean;
+  error?: string | null;
+  items: Array<{ error?: string | null }>;
+}): RefreshStatus {
+  if (j.configMissing) return "failed";
+  if (j.error) return j.error.startsWith("部分刷新失败") ? "partial" : "failed";
+  if (j.items.some((i) => Boolean(i.error))) {
+    return j.items.length > 0 && j.items.every((i) => Boolean(i.error)) ? "failed" : "partial";
+  }
+  return "ok";
+}
+
+/** 实时刷新后的页头状态行：失败/部分失败时明确提示且不把上次成功刷新时间覆盖为本次时刻 */
+export function RefreshStatusLine({
+  status,
+  lastRefresh,
+}: {
+  status: RefreshStatus;
+  lastRefresh: string;
+}) {
+  if (status === "failed") {
+    return (
+      <span style={{ fontSize: 12, color: "var(--td-error-color-6)" }}>
+        {lastRefresh ? `本次刷新失败（上次成功刷新 ${lastRefresh}）` : "本次刷新失败"}
+      </span>
+    );
+  }
+  if (status === "partial") {
+    return (
+      <span style={{ fontSize: 12, color: "#e37318" }}>
+        {lastRefresh ? `部分刷新失败（上次全部刷新 ${lastRefresh}）` : "部分刷新失败"}
+      </span>
+    );
+  }
+  return lastRefresh ? (
+    <span style={{ fontSize: 12, color: "var(--td-text-color-secondary)" }}>上次刷新 {lastRefresh}</span>
+  ) : null;
+}
+
 /** 快照页页头的状态行：选了历史日期 → 历史快照提示；页面加载读到的是库内快照（未联机查询）→ 橙色提示并引导点击刷新；
- * 否则显示上次刷新时间。refreshLabel 为该页刷新按钮文案 */
+ * 否则显示刷新状态或上次刷新时间。refreshLabel 为该页刷新按钮文案 */
 export function SnapshotStatus({
   selectedDate,
   data,
   lastRefresh,
   refreshLabel,
+  refreshStatus = "ok",
 }: {
   selectedDate: string | null;
   data: { fromDb: boolean; date: string | null; isTradingDay?: boolean } | null;
   lastRefresh: string;
   refreshLabel: string;
+  refreshStatus?: RefreshStatus;
 }) {
   if (selectedDate) {
     return (
@@ -120,9 +165,7 @@ export function SnapshotStatus({
       </span>
     );
   }
-  return lastRefresh ? (
-    <span style={{ fontSize: 12, color: "var(--td-text-color-secondary)" }}>上次刷新 {lastRefresh}</span>
-  ) : null;
+  return <RefreshStatusLine status={refreshStatus} lastRefresh={lastRefresh} />;
 }
 
 /** 选了历史日期但该日没有数据时的提示；show 由各页面按自己的数据形态判断 */

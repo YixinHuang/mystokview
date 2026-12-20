@@ -76,7 +76,7 @@ const HTTP_REQUEST_TOOL = {
   function: {
     name: "http_request",
     description:
-      "调用 MyStokView 本地 REST API，持仓的查改增删、行情与研究数据全部经此完成。path 必须以 / 开头，仅限本应用 API。",
+      "调用 MyStokView 本地 REST API，持仓的查改增删、行情与研究数据查询全部经此完成。path 必须以 / 开头，仅限持仓、行情与研究数据查询接口。",
     parameters: {
       type: "object",
       properties: {
@@ -101,8 +101,13 @@ const HTTP_REQUEST_TOOL = {
   },
 };
 
-// 工具返回直接进模型上下文，超长截断防止撑爆 token
+// 工具返回直接进模型上下文，单条超长截断 + 全会话累计上限防止多轮叠加撑爆 token
 const TOOL_RESULT_MAX_CHARS = 50000;
+const TOOL_CONTEXT_MAX_CHARS = 150000;
+// 累计超限时，较早轮次的超长工具结果收缩为开头摘要，给最近一轮留足预算
+const TOOL_TRIMMED_TARGET_CHARS = 4000;
+const TOOL_TRIMMED_MIN_CHARS = 500;
+const TOOL_TRIMMED_SUFFIX = "（较早轮次的工具结果因上下文预算已精简；如需完整数据请重新调用该接口）";
 // 个股分析响应 4~8 万字符，按通用上限从尾部截断会整表丢失，改为逐表处理：
 // STOCK_ANALYSIS_FULL_KEYS 里的表数据保证完整，其余表按下面三个参数压缩；
 // 压缩后总量仍超通用上限时逐级收紧可压缩表的单表上限，完整的表始终不动
@@ -131,6 +136,57 @@ const ALLOWED_METHODS = new Set(["GET", "POST", "PATCH", "DELETE"]);
 const BODY_METHODS = new Set(["POST", "PATCH"]);
 const STOCK_ANALYSIS_PATH = "/api/stock-analysis";
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+// 智能分析 http_request 工具允许调用的 GET 端点白名单（防止模型递归调用 /api/chat、/api/analyze，
+// 或触发 /api/batch/refresh、/api/holdings/export、/api/stock-analysis/export 等非分析/高费用接口）
+const ALLOWED_GET_PATHS = new Set([
+  "/api/holdings",
+  "/api/quotes",
+  "/api/search",
+  "/api/auth/status",
+  "/api/news",
+  "/api/news/detail",
+  "/api/technical",
+  "/api/consensus",
+  "/api/reports",
+  "/api/reports/detail",
+  "/api/fund-flow",
+  "/api/block-margin",
+  "/api/wind-news",
+  "/api/wind-consensus",
+  "/api/wind-risk",
+  "/api/wind-events",
+  "/api/wind-moneyflow",
+  "/api/wind-valuation",
+  "/api/wind-updates",
+  "/api/wind-technical",
+  "/api/wind-profile",
+  "/api/stock-analysis",
+  "/api/stock-analysis/holdings",
+  "/api/trade-calendar",
+]);
+// Wind 研究快照接口：禁止携带 force / code 绕过本地快照实时抓取消耗万得积分
+const WIND_SNAPSHOT_PATHS = new Set([
+  "/api/wind-news",
+  "/api/wind-consensus",
+  "/api/wind-risk",
+  "/api/wind-events",
+  "/api/wind-moneyflow",
+  "/api/wind-valuation",
+  "/api/wind-updates",
+  "/api/wind-technical",
+  "/api/wind-profile",
+]);
+const WESTOCK_SNAPSHOT_PATHS = new Set([
+  "/api/news",
+  "/api/technical",
+  "/api/consensus",
+  "/api/reports",
+  "/api/fund-flow",
+  "/api/block-margin",
+]);
+// 持仓单标的修改/删除路径（仅限证券代码段，排除 /api/holdings/export 等非标的子路径）
+const HOLDING_CODE_PATH_RE = /^\/api\/holdings\/(?![Ee][Xx][Pp][Oo][Rr][Tt]$)[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 interface ToolCall {
   id: string;
@@ -174,11 +230,12 @@ function localDate(): string {
 }
 
 /** 向本应用 /api/trade-calendar 取交易日信息（该接口按日缓存）；取不到时按当日取数 */
-async function resolveTradeDay(): Promise<TradeDayInfo> {
+async function resolveTradeDay(signal?: AbortSignal): Promise<TradeDayInfo> {
   const today = localDate();
   const fallback: TradeDayInfo = { today, isTradingDay: true, baseDate: today, calendarOk: false };
+  const { signal: reqSignal, clear } = withAbortTimeout(5_000, signal);
   try {
-    const resp = await fetch(`${API_BASE}/api/trade-calendar`, { signal: AbortSignal.timeout(5_000) });
+    const resp = await fetch(`${API_BASE}/api/trade-calendar`, { signal: reqSignal });
     if (!resp.ok) return fallback;
     const j = await resp.json();
     if (typeof j?.is_trading_day !== "boolean" || !DATE_RE.test(String(j?.date ?? "")) || !DATE_RE.test(String(j?.latest_trading_day ?? ""))) {
@@ -187,6 +244,8 @@ async function resolveTradeDay(): Promise<TradeDayInfo> {
     return { today: String(j.date), isTradingDay: j.is_trading_day, baseDate: String(j.latest_trading_day), calendarOk: true };
   } catch {
     return fallback;
+  } finally {
+    clear();
   }
 }
 
@@ -202,20 +261,91 @@ function tradeDayPrompt(td: TradeDayInfo): string {
   return `\n\n## 当前交易日\n\n${todayLine}个股分析照此调用（date 固定用 ${td.baseDate}）：\n${example}`;
 }
 
-/** 个股分析接口的日期口径：未传 date、或把非交易日的今天当成 date 时，改为规则日期（当日 / 最近一个交易日）。
- * 模型偶尔把查询串直接拼在 path 里，两种写法一并处理 */
+/** 解析并校验模型传入的 path 与 query：拆分内联查询串并合并 query，阻止 URL 编码或路径穿越绕过 */
+function parseApiTarget(
+  rawPath: unknown,
+  rawQuery: unknown
+): { pathname: string; query: URLSearchParams; error?: string } {
+  if (typeof rawPath !== "string" || !rawPath.startsWith("/") || rawPath.includes("://")) {
+    return { pathname: "", query: new URLSearchParams(), error: "path 必须以 / 开头，仅限本应用 API" };
+  }
+  if (rawPath.includes("\\") || rawPath.includes("#") || /[\x00-\x1f\x7f]/.test(rawPath)) {
+    return { pathname: "", query: new URLSearchParams(), error: "path 包含非法字符" };
+  }
+  const qIdx = rawPath.indexOf("?");
+  const pathPart = qIdx >= 0 ? rawPath.slice(0, qIdx) : rawPath;
+  const searchPart = qIdx >= 0 ? rawPath.slice(qIdx + 1) : "";
+  if (pathPart.includes("%") || pathPart.includes("//") || pathPart.split("/").some((s) => s === "." || s === "..")) {
+    return { pathname: "", query: new URLSearchParams(), error: "path 包含非法路径段" };
+  }
+  const pathname = pathPart.length > 1 ? pathPart.replace(/\/+$/, "") : pathPart;
+  // 经标准 URL 解析二次核对，防止任何规范化差异
+  let parsed: URL;
+  try {
+    parsed = new URL(rawPath, "http://localhost");
+  } catch {
+    return { pathname: "", query: new URLSearchParams(), error: "path 格式非法" };
+  }
+  const normalizedParsed = parsed.pathname.length > 1 ? parsed.pathname.replace(/\/+$/, "") : parsed.pathname;
+  if (parsed.origin !== "http://localhost" || normalizedParsed !== pathname) {
+    return { pathname: "", query: new URLSearchParams(), error: "path 格式非法" };
+  }
+  const query = new URLSearchParams(searchPart);
+  if (rawQuery && typeof rawQuery === "object" && !Array.isArray(rawQuery)) {
+    for (const [k, v] of Object.entries(rawQuery)) {
+      if (v !== undefined && v !== null) query.set(k, String(v));
+    }
+  }
+  return { pathname, query };
+}
+
+/** 校验智能分析可调用的端点与查询参数，返回错误原因（通过返回 null） */
+export function validateApiEndpoint(method: string, pathname: string, query: URLSearchParams): string | null {
+  const hasParam = (name: string) => {
+    const target = name.toLowerCase();
+    for (const k of query.keys()) {
+      if (k.toLowerCase() === target) return true;
+    }
+    return false;
+  };
+  if (method === "GET") {
+    if (!ALLOWED_GET_PATHS.has(pathname)) {
+      return `不允许调用 GET ${pathname}：智能分析仅开放持仓、行情与研究数据查询接口`;
+    }
+    if (WIND_SNAPSHOT_PATHS.has(pathname)) {
+      if (hasParam("force")) {
+        return `不允许对 ${pathname} 使用 force 参数强制实时抓取（会消耗万得积分）；请去掉 force 读取本地快照，或改用 /api/stock-analysis`;
+      }
+      if (hasParam("code")) {
+        return `不允许对 ${pathname} 使用 code 参数单独实时刷新（会消耗万得积分）；请改用 /api/stock-analysis 查询该股票本地快照`;
+      }
+    } else if (WESTOCK_SNAPSHOT_PATHS.has(pathname) && hasParam("force")) {
+      return `不允许对 ${pathname} 使用 force 参数强制刷新；请去掉 force 按默认规则读取，或传入 date=YYYY-MM-DD 回看历史快照`;
+    }
+    return null;
+  }
+  if (method === "POST") {
+    return pathname === "/api/holdings" ? null : `不允许调用 POST ${pathname}：POST 仅允许用于新增持仓（/api/holdings）`;
+  }
+  if (method === "PATCH" || method === "DELETE") {
+    return HOLDING_CODE_PATH_RE.test(pathname)
+      ? null
+      : `不允许调用 ${method} ${pathname}：${method} 仅允许用于修改或删除指定持仓（/api/holdings/<证券代码>）`;
+  }
+  return `不支持的 HTTP 方法：${method}`;
+}
+
+/** 个股分析接口的日期口径：未传 date、或把非交易日的今天当成 date 时，改为规则日期（当日 / 最近一个交易日） */
 function withTradeDayDate(
-  path: string,
-  query: Record<string, unknown> | undefined,
+  pathname: string,
+  query: Record<string, string>,
   td: TradeDayInfo
-): { path: string; query: Record<string, unknown> } {
-  const [basePath, search = ""] = path.split("?");
-  if (basePath.replace(/\/+$/, "") !== STOCK_ANALYSIS_PATH) return { path, query: query ?? {} };
-  const params = new URLSearchParams(search);
-  for (const [k, v] of Object.entries(query ?? {})) params.set(k, String(v));
+): { path: string; query: Record<string, string> } {
+  if (pathname !== STOCK_ANALYSIS_PATH) return { path: pathname, query };
+  const params = new URLSearchParams(query);
   const date = params.get("date");
   if (!date || (date === td.today && !td.isTradingDay)) params.set("date", td.baseDate);
-  return { path: basePath, query: Object.fromEntries(params) };
+  return { path: pathname, query: Object.fromEntries(params) };
 }
 
 /** 递归精简：长文本截取片段、数组只留前若干项，结构保持为合法 JSON；changed 表示内容是否被改动过 */
@@ -264,95 +394,185 @@ function compactStockAnalysis(body: any): unknown {
   }
 }
 
-/** 请求一轮补全（流式）：文本增量以 text 事件产出，返回本轮完整文本与工具调用 */
-async function* requestChat(
-  messages: unknown[],
-  withTools: boolean
-): AsyncGenerator<AgentStreamEvent, ChatRoundResult> {
-  const resp = await fetch(completionsEndpoint(), {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${LLM_API_KEY}`,
+/** 将外部取消信号（客户端断开）与请求超时合并为单个 AbortSignal（兼容 Node 18，无需 AbortSignal.any） */
+function withAbortTimeout(timeoutMs: number, signal?: AbortSignal): { signal: AbortSignal; clear: () => void } {
+  const ctrl = new AbortController();
+  if (signal?.aborted) {
+    ctrl.abort(signal.reason);
+    return { signal: ctrl.signal, clear: () => {} };
+  }
+  const onAbort = () => ctrl.abort(signal?.reason ?? new Error("Aborted"));
+  signal?.addEventListener("abort", onAbort, { once: true });
+  const timer = setTimeout(() => ctrl.abort(new DOMException("The operation timed out.", "TimeoutError")), timeoutMs);
+  timer.unref?.();
+  return {
+    signal: ctrl.signal,
+    clear: () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
     },
-    body: JSON.stringify({
-      model: LLM_MODEL_ID,
-      messages,
-      stream: true,
-      ...(withTools ? { tools: [HTTP_REQUEST_TOOL] } : {}),
-    }),
-    signal: AbortSignal.timeout(180_000),
-  });
-  if (!resp.ok) {
-    throw new LLMHttpError(resp.status, (await resp.text()).slice(0, 300));
-  }
-
-  // 兼容个别不支持流式、无视 stream 参数直接回 JSON 的服务
-  if ((resp.headers.get("content-type") ?? "").includes("application/json")) {
-    const data: any = await resp.json();
-    const msg = data?.choices?.[0]?.message ?? {};
-    const text = String(msg.content ?? "");
-    if (text) yield { type: "text", text };
-    return { text, toolCalls: normalizeToolCalls(msg.tool_calls) };
-  }
-
-  if (!resp.body) throw new Error("LLM 响应无内容");
-  const reader = resp.body.getReader();
-  const decoder = new TextDecoder();
-  let buf = "";
-  let text = "";
-  let finish = "";
-  const calls = new Map<number, ToolCall>();
-  // 流式 tool_calls 按 index 分片增量下发，需按序累积
-  const absorbDelta = (delta: any): AgentStreamEvent[] => {
-    const events: AgentStreamEvent[] = [];
-    if (delta?.content) {
-      text += String(delta.content);
-      events.push({ type: "text", text: String(delta.content) });
-    }
-    for (const tc of Array.isArray(delta?.tool_calls) ? delta.tool_calls : []) {
-      const i = Number(tc?.index ?? 0);
-      const cur = calls.get(i) ?? { id: "", name: "", args: "" };
-      cur.id = String(tc?.id ?? "") || cur.id;
-      cur.name = String(tc?.function?.name ?? "") || cur.name;
-      cur.args += String(tc?.function?.arguments ?? "");
-      calls.set(i, cur);
-    }
-    return events;
   };
-
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buf += decoder.decode(value, { stream: true });
-    let idx: number;
-    while ((idx = buf.indexOf("\n")) >= 0) {
-      const line = buf.slice(0, idx).trim();
-      buf = buf.slice(idx + 1);
-      if (!line.startsWith("data:")) continue;
-      const payload = line.slice(5).trim();
-      if (payload === "[DONE]") continue;
-      let chunk: any;
-      try {
-        chunk = JSON.parse(payload);
-      } catch {
-        continue;
-      }
-      const choice = chunk?.choices?.[0];
-      if (choice?.finish_reason) finish = String(choice.finish_reason);
-      yield* absorbDelta(choice?.delta);
-    }
-  }
-  const toolCalls = [...calls.values()].filter((c) => c.name);
-  if (finish === "length" && text) {
-    const tip = "\n（输出因长度限制被截断）";
-    text += tip;
-    yield { type: "text", text: tip };
-  }
-  return { text, toolCalls };
 }
 
-async function execApiRequest(rawArgs: string, tradeDay: TradeDayInfo): Promise<string> {
+/** 控制所有 role: "tool" 消息的累计字符数不超过 maxTotalChars：
+ * 超限时按从旧到新收缩较早轮次的工具结果为开头摘要，优先保证最新 keepRecentCount 条完整；
+ * 若单轮并行返回仍超限，再从最早的工具结果继续收缩直至满足预算 */
+export function enforceToolContextBudget(
+  messages: Array<{ role?: string; content?: unknown }>,
+  maxTotalChars = TOOL_CONTEXT_MAX_CHARS,
+  keepRecentCount = 0
+): void {
+  const toolIndices: number[] = [];
+  let total = 0;
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    if (m?.role === "tool" && typeof m.content === "string") {
+      toolIndices.push(i);
+      total += m.content.length;
+    }
+  }
+  if (total <= maxTotalChars) return;
+
+  const trimOne = (idx: number, targetChars: number) => {
+    const content = messages[idx].content as string;
+    if (content.length <= TOOL_TRIMMED_MIN_CHARS) return;
+    const cut = Math.min(content.length, Math.max(TOOL_TRIMMED_MIN_CHARS, targetChars));
+    if (cut >= content.length) return;
+    const next = `${content.slice(0, cut)}…${TOOL_TRIMMED_SUFFIX}`;
+    if (next.length < content.length) {
+      total -= content.length - next.length;
+      messages[idx].content = next;
+    }
+  };
+
+  // 第一阶段：优先收缩较早轮次，保护本轮最新拿到的 keepRecentCount 条结果
+  const protectedFrom = Math.max(0, toolIndices.length - keepRecentCount);
+  for (let k = 0; k < protectedFrom && total > maxTotalChars; k++) {
+    trimOne(toolIndices[k], TOOL_TRIMMED_TARGET_CHARS);
+  }
+  if (total <= maxTotalChars) return;
+  // 第二阶段：单轮并行返回过多时，再收缩本轮较早的工具结果
+  for (let k = protectedFrom; k < toolIndices.length && total > maxTotalChars; k++) {
+    trimOne(toolIndices[k], TOOL_TRIMMED_TARGET_CHARS);
+  }
+  // 第三阶段（极端兜底）：若数量极多导致仍超限，按从旧到新逐步对半收缩直至满足预算
+  while (total > maxTotalChars) {
+    let shrunk = false;
+    for (const idx of toolIndices) {
+      if (total <= maxTotalChars) break;
+      const before = (messages[idx].content as string).length;
+      if (before > TOOL_TRIMMED_MIN_CHARS) {
+        trimOne(idx, Math.max(TOOL_TRIMMED_MIN_CHARS, Math.floor(before / 2)));
+        if ((messages[idx].content as string).length < before) shrunk = true;
+      }
+    }
+    if (!shrunk) break;
+  }
+}
+
+/** 请求一轮补全（流式）：文本增量以 text 事件产出，返回本轮完整文本与工具调用；客户端断开时立即取消上游请求 */
+async function* requestChat(
+  messages: unknown[],
+  withTools: boolean,
+  signal?: AbortSignal
+): AsyncGenerator<AgentStreamEvent, ChatRoundResult> {
+  if (signal?.aborted) return { text: "", toolCalls: [] };
+  const { signal: reqSignal, clear } = withAbortTimeout(180_000, signal);
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  try {
+    const resp = await fetch(completionsEndpoint(), {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${LLM_API_KEY}`,
+      },
+      body: JSON.stringify({
+        model: LLM_MODEL_ID,
+        messages,
+        stream: true,
+        ...(withTools ? { tools: [HTTP_REQUEST_TOOL] } : {}),
+      }),
+      signal: reqSignal,
+    });
+    if (!resp.ok) {
+      throw new LLMHttpError(resp.status, (await resp.text()).slice(0, 300));
+    }
+
+    // 兼容个别不支持流式、无视 stream 参数直接回 JSON 的服务
+    if ((resp.headers.get("content-type") ?? "").includes("application/json")) {
+      const data: any = await resp.json();
+      const msg = data?.choices?.[0]?.message ?? {};
+      const text = String(msg.content ?? "");
+      if (text && !signal?.aborted) yield { type: "text", text };
+      return { text, toolCalls: normalizeToolCalls(msg.tool_calls) };
+    }
+
+    if (!resp.body) throw new Error("LLM 响应无内容");
+    reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    let text = "";
+    let finish = "";
+    const calls = new Map<number, ToolCall>();
+    // 流式 tool_calls 按 index 分片增量下发，需按序累积
+    const absorbDelta = (delta: any): AgentStreamEvent[] => {
+      const events: AgentStreamEvent[] = [];
+      if (delta?.content) {
+        text += String(delta.content);
+        events.push({ type: "text", text: String(delta.content) });
+      }
+      for (const tc of Array.isArray(delta?.tool_calls) ? delta.tool_calls : []) {
+        const i = Number(tc?.index ?? 0);
+        const cur = calls.get(i) ?? { id: "", name: "", args: "" };
+        cur.id = String(tc?.id ?? "") || cur.id;
+        cur.name = String(tc?.function?.name ?? "") || cur.name;
+        cur.args += String(tc?.function?.arguments ?? "");
+        calls.set(i, cur);
+      }
+      return events;
+    };
+
+    for (;;) {
+      if (signal?.aborted) return { text, toolCalls: [] };
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let idx: number;
+      while ((idx = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line.startsWith("data:")) continue;
+        const payload = line.slice(5).trim();
+        if (payload === "[DONE]") continue;
+        let chunk: any;
+        try {
+          chunk = JSON.parse(payload);
+        } catch {
+          continue;
+        }
+        const choice = chunk?.choices?.[0];
+        if (choice?.finish_reason) finish = String(choice.finish_reason);
+        yield* absorbDelta(choice?.delta);
+        if (signal?.aborted) return { text, toolCalls: [] };
+      }
+    }
+    const toolCalls = [...calls.values()].filter((c) => c.name);
+    if (finish === "length" && text) {
+      const tip = "\n（输出因长度限制被截断）";
+      text += tip;
+      yield { type: "text", text: tip };
+    }
+    return { text, toolCalls };
+  } finally {
+    clear();
+    if (reader) {
+      reader.cancel().catch(() => {});
+    }
+  }
+}
+
+async function execApiRequest(rawArgs: string, tradeDay: TradeDayInfo, signal?: AbortSignal): Promise<string> {
+  if (signal?.aborted) return JSON.stringify({ error: "请求已取消" });
   let args: { method?: string; path?: string; query?: Record<string, unknown>; body?: unknown };
   try {
     args = JSON.parse(rawArgs || "{}");
@@ -363,20 +583,29 @@ async function execApiRequest(rawArgs: string, tradeDay: TradeDayInfo): Promise<
   if (!ALLOWED_METHODS.has(method)) {
     return JSON.stringify({ error: "method 仅支持 GET / POST / PATCH / DELETE" });
   }
-  const p = String(args.path ?? "");
-  if (!p.startsWith("/") || p.includes("://")) {
-    return JSON.stringify({ error: "path 必须以 / 开头，仅限本应用 API" });
+  const parsedTarget = parseApiTarget(args.path, args.query);
+  if (parsedTarget.error) {
+    return JSON.stringify({ error: parsedTarget.error });
+  }
+  const endpointError = validateApiEndpoint(method, parsedTarget.pathname, parsedTarget.query);
+  if (endpointError) {
+    return JSON.stringify({ error: endpointError });
   }
   // 个股分析接口按交易日口径补正 date
-  const { path: apiPath, query } = withTradeDayDate(p, args.query, tradeDay);
+  const { path: apiPath, query } = withTradeDayDate(
+    parsedTarget.pathname,
+    Object.fromEntries(parsedTarget.query),
+    tradeDay
+  );
   const qs = new URLSearchParams(Object.entries(query).map(([k, v]) => [k, String(v)])).toString();
+  const { signal: reqSignal, clear } = withAbortTimeout(90_000, signal);
   try {
     const resp = await fetch(`${API_BASE}${apiPath}${qs ? `?${qs}` : ""}`, {
       method,
       headers: BODY_METHODS.has(method) ? { "Content-Type": "application/json" } : undefined,
       body: BODY_METHODS.has(method) && args.body != null ? JSON.stringify(args.body) : undefined,
       // 实时抓取全部持仓的研究接口较慢（westock 限流 50 次/分钟），放宽超时
-      signal: AbortSignal.timeout(90_000),
+      signal: reqSignal,
     });
     const text = await resp.text();
     let body: unknown = text;
@@ -391,13 +620,16 @@ async function execApiRequest(rawArgs: string, tradeDay: TradeDayInfo): Promise<
     return out.length > TOOL_RESULT_MAX_CHARS ? out.slice(0, TOOL_RESULT_MAX_CHARS) + "…（响应过长已截断）" : out;
   } catch (e: any) {
     return JSON.stringify({ error: String(e?.message ?? e) });
+  } finally {
+    clear();
   }
 }
 
-/** 发起一次智能分析对话，返回 SSE 友好的异步事件流（与持仓管家事件结构一致） */
+/** 发起一次智能分析对话，返回 SSE 友好的异步事件流（与持仓管家事件结构一致）；客户端断开时经 signal 取消上游请求 */
 export async function* runAnalyzerTurn(
   userMessage: string,
-  history: Array<{ role: string; content: string }>
+  history: Array<{ role: string; content: string }>,
+  signal?: AbortSignal
 ): AsyncGenerator<AgentStreamEvent> {
   if (!LLM_API_URL || !LLM_API_KEY || !LLM_MODEL_ID) {
     yield {
@@ -410,12 +642,14 @@ export async function* runAnalyzerTurn(
     };
     return;
   }
+  if (signal?.aborted) return;
 
   // 个股分析的取数日期口径：当日为 A 股交易日取当日，否则取最近一个交易日
-  const tradeDay = await resolveTradeDay();
+  const tradeDay = await resolveTradeDay(signal);
+  if (signal?.aborted) return;
 
   // 与持仓管家同款上下文策略：最近 10 条历史（user/assistant 原文）+ 最新消息，引擎侧无跨轮记忆
-  const messages: unknown[] = [
+  const messages: Array<{ role?: string; content?: unknown; [k: string]: unknown }> = [
     { role: "system", content: ANALYZER_SYSTEM_PROMPT + tradeDayPrompt(tradeDay) },
     ...history.slice(-10).map((m) => ({ role: m.role === "user" ? "user" : "assistant", content: m.content })),
     { role: "user", content: userMessage },
@@ -423,8 +657,12 @@ export async function* runAnalyzerTurn(
 
   try {
     for (let round = 0; ; round++) {
+      if (signal?.aborted) return;
+      // 每轮发往模型前确保全部工具结果累计不超过上下文预算
+      enforceToolContextBudget(messages, TOOL_CONTEXT_MAX_CHARS, 0);
       // 达到轮次上限后不再提供工具，强制模型基于已有信息收尾
-      const { text, toolCalls } = yield* requestChat(messages, round < MAX_TOOL_ROUNDS);
+      const { text, toolCalls } = yield* requestChat(messages, round < MAX_TOOL_ROUNDS, signal);
+      if (signal?.aborted) return;
       if (toolCalls.length === 0) {
         yield { type: "done" };
         return;
@@ -439,6 +677,7 @@ export async function* runAnalyzerTurn(
         })),
       });
       for (let i = 0; i < toolCalls.length; i++) {
+        if (signal?.aborted) return;
         const call = toolCalls[i];
         if (!call.id) call.id = `call_${round}_${i}`; // 个别服务流式下发不带 id，补一个保证消息配对
         let methodLabel = "GET";
@@ -452,11 +691,17 @@ export async function* runAnalyzerTurn(
           /* 仅用于前端展示，解析失败忽略 */
         }
         yield { type: "tool", toolName: `${methodLabel} ${pathLabel}`.trim() };
-        const result = await execApiRequest(call.args, tradeDay);
+        if (signal?.aborted) return;
+        const result = await execApiRequest(call.args, tradeDay, signal);
+        if (signal?.aborted) return;
         messages.push({ role: "tool", tool_call_id: call.id, content: result });
       }
+      // 本轮全部工具结果入栈后校验预算：优先保留本轮刚拿到的结果，收缩较早轮次
+      enforceToolContextBudget(messages, TOOL_CONTEXT_MAX_CHARS, toolCalls.length);
     }
   } catch (e: any) {
+    // 客户端主动断开：静默退出，不误报成 LLM 超时也不污染会话历史
+    if (signal?.aborted) return;
     const msg = String(e?.message ?? e);
     if (e instanceof LLMHttpError && (e.status === 401 || e.status === 403)) {
       yield {

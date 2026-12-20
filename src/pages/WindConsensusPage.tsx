@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Button, Card, Space, Tag, MessagePlugin } from "tdesign-react";
 import { RefreshIcon } from "tdesign-icons-react";
-import { SnapshotDatePicker, SnapshotDateTags } from "../components/snapshot";
+import { RefreshStatusLine, SnapshotDatePicker, SnapshotDateTags, windRefreshState, type RefreshStatus } from "../components/snapshot";
 import { fmtPct } from "../utils";
 import type { WindConsensusData, WindConsensusEntry, WindConsensusPayload } from "../types";
 
@@ -121,6 +121,11 @@ function ConsensusRow({
       </div>
       {c ? (
         <div>
+          {entry.error && (
+            <div style={{ fontSize: 12, color: "var(--td-error-color-6)", marginBottom: 6 }}>
+              最近抓取失败：{entry.error}
+            </div>
+          )}
           <div style={{ fontSize: 13, lineHeight: 1.9 }}>
             一致目标价 <span style={{ fontWeight: 600 }}>{c.target_price ?? "--"}</span>
             <span style={{ color: "var(--td-text-color-secondary)" }}>
@@ -160,6 +165,7 @@ export default function WindConsensusPage() {
   const [data, setData] = useState<WindConsensusPayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [lastRefresh, setLastRefresh] = useState("");
+  const [refreshStatus, setRefreshStatus] = useState<RefreshStatus>("ok");
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const [singleLoading, setSingleLoading] = useState<string | null>(null);
   const dateRef = useRef<string | null>(null);
@@ -180,16 +186,21 @@ export default function WindConsensusPage() {
       const r = await fetch(url);
       const j = await r.json();
       if (!r.ok) throw new Error(j.error ?? "请求失败");
-      if (j.error) MessagePlugin.warning(j.error);
       if (mounted.current && seq === seqRef.current) {
+        const state = windRefreshState(j);
+        if (j.error) MessagePlugin.warning(j.error);
+        else if (state !== "ok" && !j.configMissing) MessagePlugin.warning("部分持仓刷新失败，请查看下方详情");
         setData(j);
         if (force) {
-          // 规则 3：强刷成功即回到当日视图，清空日期选择（否则副标题仍停留在历史快照提示）
+          // 规则 3：强刷即回到当日视图，清空日期选择（否则副标题仍停留在历史快照提示）
           dateRef.current = null;
           setSelectedDate(null);
         }
         if (!j.fromDb) {
-          setLastRefresh(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
+          setRefreshStatus(state);
+          if (state === "ok") {
+            setLastRefresh(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
+          }
         }
       }
     } catch (e: any) {
@@ -217,6 +228,8 @@ export default function WindConsensusPage() {
       }
       if (j.refreshed?.noData) {
         MessagePlugin.warning(j.error ? `未查询到该股票的当日数据：${j.error}` : "未查询到该股票的当日数据");
+      } else if (j.error) {
+        MessagePlugin.warning(`已刷新该股票预期，但部分内容抓取失败：${j.error}`);
       } else {
         MessagePlugin.success("已单独刷新该股票预期");
       }
@@ -225,7 +238,8 @@ export default function WindConsensusPage() {
         // 单独刷新写入的是当日数据（noData 时响应即最近日期快照视图）→ 清除历史选择
         dateRef.current = null;
         setSelectedDate(null);
-        if (!j.fromDb && !j.refreshed?.noData) {
+        if (!j.refreshed?.noData) setRefreshStatus("ok");
+        if (!j.fromDb && !j.refreshed?.noData && !j.error) {
           setLastRefresh(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
         }
       }
@@ -271,11 +285,7 @@ export default function WindConsensusPage() {
               <span style={{ fontSize: 12, color: "var(--td-text-color-secondary)" }}>当日数据来自本地数据库</span>
             )
           ) : (
-            lastRefresh && (
-              <span style={{ fontSize: 12, color: "var(--td-text-color-secondary)" }}>
-                上次刷新 {lastRefresh}
-              </span>
-            )
+            <RefreshStatusLine status={refreshStatus} lastRefresh={lastRefresh} />
           )}
         </div>
         <Space>
@@ -307,7 +317,7 @@ export default function WindConsensusPage() {
       )}
 
       {data && !data.configMissing && data.error && (
-        <Alert theme="error" style={{ marginBottom: 16 }} title="万得 MCP 调用失败" message={data.error} />
+        <Alert theme="error" style={{ marginBottom: 16 }} title="万得 MCP 刷新失败" message={data.error} />
       )}
 
       {data && (

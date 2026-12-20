@@ -1,6 +1,6 @@
 # MyStokView · 我的股票
 
-基于 [CodeBuddy Agent SDK](https://www.codebuddy.ai) 的**股票持仓管理 Web 应用**。用于记录 A 股 / ETF 持仓，结合实时行情计算市值、浮动盈亏、权重与已实现盈亏，并内置一个能用自然语言查询 / 修改持仓的「持仓管家」AI 助手。
+基于 [CodeBuddy Agent SDK](https://www.codebuddy.ai) 与 OpenAI 兼容接口的**股票持仓管理 Web 应用**。用于记录 A 股 / ETF 持仓，结合 westock 实时行情与万得 MCP 研究数据计算市值、浮动盈亏、权重与已实现盈亏，并内置「持仓管家」（自然语言查改持仓）与「智能分析」（独立 LLM 引擎，覆盖持仓管理并叠加多维研究数据分析）两个 AI 助手。
 
 ---
 
@@ -21,11 +21,11 @@
 
 | 层 | 技术 |
 |---|---|
-| 前端 | React 18 + TypeScript + Vite + TDesign React |
+| 前端 | React 18 + TypeScript + Vite + TDesign React + react-markdown |
 | 后端 | Node.js + Express 4 + TypeScript（`tsx` 直接运行 TS） |
-| 数据库 | better-sqlite3（本地文件 `data/portfolio.db` 持仓主库 + `data/winddata.db` Wind 研究快照库（含交易日表 `trandate`），均 WAL 模式） |
-| AI | `@tencent-ai/agent-sdk`（内置 CodeBuddy CLI） |
-| 行情 | 外部 CLI `westock`（需单独安装并扫码授权） |
+| 数据库 | better-sqlite3（本地文件 `data/portfolio.db` 持仓主库与通用快照 + `data/winddata.db` Wind 研究快照与交易日表 `trandate`，均 WAL 模式） |
+| AI | `@tencent-ai/agent-sdk`（内置 CodeBuddy CLI，「持仓管家」）+ OpenAI 兼容 `chat/completions` 自研工具循环（`server/myagent.ts`，「智能分析」） |
+| 数据源 | 外部 CLI `westock`（行情与免费研究数据，需单独安装并扫码授权）+ 万得 MCP（HTTP/SSE JSON-RPC 2.0，Wind 研究数据） |
 
 ---
 
@@ -144,9 +144,9 @@ npx codebuddy login     # 浏览器登录（推荐）
 
 - 不依赖 CodeBuddy CLI 与 `@tencent-ai/agent-sdk`，只需一个 OpenAI 兼容接口的 Key；
 - 叠加研究数据：技术面 / 资金面 / 一致预期 / 新闻研报 / Wind 快照均可作为分析依据（支持 `?date=` 回看历史快照）；
-- 流式输出：LLM 的文本增量实时经 SSE 转发到页面；
+- 流式输出：LLM 的文本增量实时经 SSE 转发到页面；客户端断开连接时自动取消上游 LLM 请求，不再空等超时；单条工具结果上限 50000 字符、全会话工具结果累计上限 150000 字符（超限时优先将较早轮次收缩为摘要，保证最新一轮数据完整）；
 - 历史对话按日期回看：与 Wind 快照页同款交互（右上日期选择、左上「历史快照」日期标签、最近日期优先展示），历史视图只读，「今日对话」按钮回到当天；日期标签只展示最近 10 个对话日期，不做快照页的「最多 14 个」抽稀；
-- 工具仅限本应用 API（path 必须以 / 开头），会话历史共用 `chat_messages` 表（含 `chatdate` 对话日期列），按 `sessionId = analyzer` 隔离。
+- 工具仅限本应用 API（path 必须以 / 开头），并受端点白名单约束——仅开放持仓管理、行情与研究数据查询接口，拒绝调用对话、批量处理与导出接口，且禁止对研究快照接口传 `force` 或对 Wind 快照接口传 `code` 强刷消耗积分；会话历史共用 `chat_messages` 表（含 `chatdate` 对话日期列），按 `sessionId = analyzer` 隔离。
 - 个股分析取数：分析单只个股时调用 `GET /api/stock-analysis?code=&date=` 读取该股在本地各数据表中的快照（只读，不触发实时抓取）。取数日期口径为「当日为 A 股交易日取当日，否则取最近一个 A 股交易日」：由 `GET /api/trade-calendar` 判定（优先查本地交易日表 `trandate`，今日不在表的已录入区间内时改查 westock 交易日历，westock 不可用时退化为按周一至周五推断，不含法定节假日；按日缓存），引擎在每轮对话开始时解析并把日期写给模型，模型漏传日期、或在非交易日传了今天时由引擎自动改写，用户明确指定的其他日期保持不变。送入模型时，行情缓存、Wind 技术分析、Wind 资金流向、Wind 估值、Wind 一致预期、Wind 风险指标、资金流向 7 张表的数据保持完整，公司画像、事件、公司动态、新闻、研报、大宗交易等表会压缩（长文本只留开头片段、列表只留前若干项）。
 
 ---
@@ -192,19 +192,64 @@ npx codebuddy login     # 浏览器登录（推荐）
 ```
 mystokview/
 ├── scripts/
-│   └── check-prereqs.sh     运行前环境预检（Node / 依赖 / westock）
+│   ├── backup.sh            数据库快照备份脚本
+│   ├── check-prereqs.sh     运行前环境预检（Node / 依赖 / westock）
+│   ├── docker-test.sh       systemd / 容器环境冒烟测试脚本
+│   └── make-release.sh      打包发行版安装包（release/mystokview-<version>.tar.gz）
 ├── server/
-│   ├── index.ts             Express 路由 + 盈亏计算 + SSE 对话
-│   ├── db.ts                建表、种子数据、持仓/行情缓存/聊天/交易日仓库
-│   ├── market.ts            调用 westock，解析行情，未授权回退缓存
+│   ├── index.ts             Express 全部 REST 路由 + 盈亏/权重计算 + SSE 对话端点
+│   ├── db.ts                双库建表（portfolio.db / winddata.db）、种子数据、持仓/行情/对话/快照/交易日仓库
+│   ├── market.ts            调用 westock CLI，解析行情与研究数据，未授权回退缓存
+│   ├── windMcp.ts           万得 MCP 客户端、Key 池自动切换与研究数据抓取
+│   ├── rateLimit.ts         滑动窗口限流器（westock / 万得 MCP 共享限流）
+│   ├── tradeDay.ts          A 股交易日推算与快照加载判定纯函数
 │   ├── batch.ts             批量处理的后台任务、进程内调用路由与结果判定
-│   └── agent.ts             Agent SDK 封装，系统提示词，SSE 事件流
+│   ├── agent.ts             持仓管家（CodeBuddy Agent SDK 封装、系统提示词、SSE 事件流）
+│   ├── myagent.ts           智能分析（OpenAI 兼容流式对话 + 工具循环与端点白名单）
+│   ├── stockAnalysisMd.ts   个股分析汇总结果转 Markdown 纯函数
+│   └── holdingsMd.ts        持仓明细转 Markdown 纯函数
 ├── src/
-│   ├── pages/               HoldingsPage（持仓）、ChatPage（管家）
-│   ├── components/          OverviewCards / HoldingsTable / AddHoldingDialog / AuthBanner
-│   ├── types.ts / utils.ts / App.tsx / main.tsx
-├── vite.config.ts          代理 /api → localhost:3001
-├── .env.example            环境变量示例
+│   ├── pages/
+│   │   ├── HoldingsPage.tsx         我的持仓（盈亏/权重/自动刷新/导出持仓）
+│   │   ├── BatchPage.tsx            批量处理（免费数据 / Wind 技术与基本面）
+│   │   ├── StockAnalysisPage.tsx    个股分析（本地快照只读汇总与导出）
+│   │   ├── ChatPage.tsx             AI 持仓管家
+│   │   ├── AnalyzerPage.tsx         AI 智能分析（Markdown 渲染与历史对话回看）
+│   │   ├── NewsPage.tsx             我的新闻（westock）
+│   │   ├── TechnicalPage.tsx        技术分析（westock）
+│   │   ├── ConsensusPage.tsx        一致预期（westock）
+│   │   ├── ReportsPage.tsx          我的研报（westock）
+│   │   ├── FundFlowPage.tsx         资金流向（westock）
+│   │   ├── BlockTradePage.tsx       大宗交易与两融（westock）
+│   │   ├── WindNewsPage.tsx         Wind 新闻（财经新闻 + 官方公告）
+│   │   ├── WindConsensusPage.tsx    Wind 一致预期
+│   │   ├── WindRiskPage.tsx         Wind 风险指标
+│   │   ├── WindEventsPage.tsx       Wind 事件
+│   │   ├── WindMoneyFlowPage.tsx    Wind 资金流向
+│   │   ├── WindValuationPage.tsx    Wind 估值
+│   │   ├── WindUpdatesPage.tsx      Wind 公司动态
+│   │   ├── WindTechnicalPage.tsx    Wind 技术分析
+│   │   └── WindProfilePage.tsx      Wind 公司画像
+│   ├── components/
+│   │   ├── OverviewCards.tsx        持仓概览卡片
+│   │   ├── HoldingsTable.tsx        持仓明细表
+│   │   ├── AddHoldingDialog.tsx     新增 / 编辑持仓弹窗
+│   │   ├── AuthBanner.tsx           westock 授权提示横幅
+│   │   ├── MarginSection.tsx        融资融券数据行（资金流向 / 大宗交易共用）
+│   │   ├── JsonView.tsx             异构 JSON 递归渲染器
+│   │   ├── MarkdownView.tsx         Markdown 渲染器（智能分析 / Wind 公司动态共用）
+│   │   ├── SnapshotDataView.tsx     个股分析快照通用渲染器
+│   │   ├── WindToolPage.tsx         Wind 通用工具页骨架（估值 / 动态 / 技术 / 画像共用）
+│   │   └── snapshot.tsx             历史快照日期选择器、抽稀标签与刷新状态行
+│   └── types.ts / utils.ts / App.tsx / main.tsx / globals.css
+├── docs/
+│   ├── AILogic.md           AI 持仓管家实现说明
+│   └── wind-mcp-api.md      万得 MCP 通道接口文档
+├── install.sh               发行版一键安装脚本（Linux systemd / macOS）
+├── wind_news_agent.py       万得 MCP Python 参考脚本
+├── vite.config.ts           代理 /api → localhost:3001
+├── tsconfig.json            TypeScript 严格模式配置
+├── .env.example             环境变量示例
 └── package.json
 ```
 
