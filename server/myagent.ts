@@ -2,7 +2,9 @@
 // 完全独立于 CodeBuddy CLI、@tencent-ai/agent-sdk，也不引用持仓管家 agent.ts（事件类型本地定义）。
 // 功能上覆盖持仓管家的全部能力（持仓查改增删 + 行情），并叠加多维研究数据分析。
 // 配置来自 .env：LLM_API_URL / LLM_API_KEY / LLM_MODEL_ID
-const API_BASE = `http://localhost:${Number(process.env.PORT || 3001)}`;
+// 与 index.ts 的监听端口语义保持一致（PORT 可经 .env 覆盖，非数字时回退 3001）
+const portRaw = Number(process.env.PORT || 3001);
+const API_BASE = `http://localhost:${Number.isFinite(portRaw) && portRaw > 0 ? portRaw : 3001}`;
 
 // 兼容历史拼写 LLM_API_ULR
 const LLM_API_URL = process.env.LLM_API_URL || process.env.LLM_API_ULR || "";

@@ -43,7 +43,8 @@ import { batchStatus, callRoute, registerBatchGroups, startBatch, type BatchApp,
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = Number(process.env.PORT || 3001);
+const portRaw = Number(process.env.PORT || 3001);
+const PORT = Number.isFinite(portRaw) && portRaw > 0 ? portRaw : 3001;
 
 seedIfEmpty();
 

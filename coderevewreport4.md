@@ -188,12 +188,19 @@
 
 ## 七、修复优先级建议
 
-1. **先做这三件**（都是小改动）：
-   - P2-2：给 `execApiRequest` 加端点拦截——这是唯一一条有直接费用影响的；
-   - P2-1：401 时也换 Key，或至少改对提示文案；
-   - P2-3：刷新失败时给出提示，别再更新「上次刷新」。
-2. **上轮遗留的三件小事**：P2-4（一行）、P2-6（一行）、P2-5（备份脚本几行）。
-3. **顺手改**：P3-1（复用 `nonEmpty`）、P3-24（`npm audit fix`）、P3-14（照抄 `vite.config.ts` 的端口守卫）。
-4. **部署相关**：P3-4（固定时区）——如果服务可能跑在容器或海外主机上，这条值得提前处理。
-5. **文档同步**：P3-28、P3-29、P3-30。AGENTS.md 是 AI 协作的上下文来源，与代码不一致会持续影响后续工作。
-6. **其余 P3** 按模块分批处理即可。
+> **截至当前进度**：**全部 6 条 P2（P2-1 ~ P2-6）已清零**，P3 已修复 **P3-7、P3-9、P3-14、P3-15、P3-22、P3-24、P3-28、P3-29、P3-30**（另已补充 `WIND_API_QPS` 限流参数与 Wind 一致预期跳过非股票）。当前剩余 **22 条 P3**（其中 P3-23 维持现状），建议按模块分 6 批处理：
+
+1. **第 1 批 · 后端健壮性与容错小修（6 条：P3-1、P3-2、P3-6、P3-8、P3-10、P3-11）**
+   - 涉及 `server/index.ts`、`server/windMcp.ts`，均为局部确定性修复：复用 `nonEmpty` 修正个股分析 `has_data` 统计；包装 MCP 连接/超时错误为中文提示；Wind 读库分支顶层透出欠费提示；`open_date` 去空格后入库；在 SPA 兜底前对未知 `/api/*` 返回 JSON 404；统一 `/api/analyze` POST 的 `sessionId` 默认值为 `analyzer`。
+2. **第 2 批 · 行情与 AI 外部边界补强（3 条：P3-5、P3-12、P3-13）**
+   - 涉及 `server/market.ts`、`server/agent.ts`、`server/db.ts` / `server/tradeDay.ts`：`searchCode` 识别未授权、`fetchNews` 检测限频；持仓管家 CLI 文本块认证报错补中文引导；交易日表超出 2027 年末退化推断时在启动日志提醒。适合用假 westock / 假 CLI 一次回归。
+3. **第 3 批 · 前端交互体验与展示安全（6 条：P3-16、P3-17、P3-18、P3-19、P3-20、P3-21）**
+   - 纯 `src/` 改动：`MarkdownView` 禁用或限制外链 `img` 防提示注入外发；`BatchPage` 授权提示支持授权后清除或重查；`ChatPage` 改用 `MarkdownView` 渲染表格；`NewsPage`/`ReportsPage` 详情弹窗加请求序号守卫；`AddHoldingDialog`/`HoldingsPage` 避免选中候选后重复搜索并补充保存后刷新失败提示；按需确认 `OverviewCards` 的 `md={3}` 是否调整为 `md={6}`。
+   - 注：**P3-23**（`NewsPage` 正文 `dangerouslySetInnerHTML`）已有后端白名单消毒，维持现状即可，不单独排期。
+4. **第 4 批 · 脚本、打包与工程配置（3 条：P3-25、P3-26、P3-27）**
+   - 涉及 `install.sh`、`scripts/make-release.sh`、`scripts/docker-test.sh`、`package.json`、`scripts/check-prereqs.sh`：打包/安装排除 `wind-mcp-doc` 与审查报告；`docker-test.sh` 等待 systemd 超时后非零退出；更新 `package.json` 描述与预检脚本的 LLM / Wind 配置提示。
+5. **第 5 批 · 需先确认口径的语义与部署项（2 条：P3-3、P3-4）**
+   - **P3-3**：个股分析选历史日期时，Wind 技术分析是否改为「不晚于所选日期的最近一次」快照（或维持现状并同步提示词）；
+   - **P3-4**：固定 `Asia/Shanghai` 时区并在 `install.sh` 的 systemd 单元补 `Environment=TZ=Asia/Shanghai`（仅跑本机东八区可后置，若计划部署到容器或 UTC 云主机建议提前）。
+6. **第 6 批 · 文档收尾（1 条：P3-31）**
+   - 待前述后端与 AI 改动落地后，统一更新 `docs/AILogic.md` 的代码行号引用并补充「智能分析」引擎架构说明，避免中途反复对齐行号。

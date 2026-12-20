@@ -27,11 +27,12 @@ export default function AddHoldingDialog({ visible, onClose, onCreated }: Props)
   useEffect(() => {
     // 清空关键词同样递增序号作废在途请求，否则旧候选会在清空后重新弹出
     const seq = ++searchSeqRef.current;
+    if (debounceRef.current) clearTimeout(debounceRef.current);
     if (!keyword.trim()) {
       setCandidates([]);
+      setSearching(false);
       return;
     }
-    if (debounceRef.current) clearTimeout(debounceRef.current);
     debounceRef.current = setTimeout(async () => {
       setSearching(true);
       try {
