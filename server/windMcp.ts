@@ -11,7 +11,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { RateLimiter } from "./rateLimit.js";
+import { RateLimiter, qpsToWindow } from "./rateLimit.js";
 
 export const WIND_MCP_ENDPOINT =
   process.env.WIND_MCP_ENDPOINT || "https://mcp.wind.com.cn/vserver_financial_docs/mcp/";
@@ -31,6 +31,21 @@ export function toWindCode(code: string): string {
   const hk = code.match(/^hk(\d{1,5})$/);
   if (hk) return `${hk[1].padStart(5, "0")}.HK`;
   return code; // 其余（如美股）原样交由服务端识别
+}
+
+/** A 股各市场的股票代码段（ETF/LOF/可转债/指数等不在其中，如 sz159xxx、sh51xxxx） */
+const STOCK_SEGMENTS: Record<string, RegExp> = {
+  sh: /^(60|68|900)/, // 主板 / 科创板 / B 股
+  sz: /^(00|30|20)/, // 主板 / 创业板 / B 股
+  bj: /^(43|83|87|88|92)/, // 北交所
+};
+
+/** westock 代码是否为股票。万得一致预期等工具只接受股票代码，ETF 等会报「不是一个有效的股票代码」，调用前据此过滤。
+ * 只对 A 股（sh/sz/bj）按代码段判断；港股的基金与股票代码段混排、无法按代码区分，其余代码一律按股票处理，交由万得判断 */
+export function isStockCode(code: string): boolean {
+  const m = code.match(/^(sh|sz|bj)(\d{6})$/);
+  if (!m) return true;
+  return STOCK_SEGMENTS[m[1]].test(m[2]);
 }
 
 /** 读取单个万得 Key：环境变量 WIND_API_KEY > ~/.wind-aifinmarket/config，未配置返回空串。 */
@@ -119,7 +134,7 @@ export class WindKeysExhaustedError extends Error {
   }
 }
 
-// 单个 Key 积分不足或认证失败后的冷却时长：冷却内不再拿它发请求（失败的请求同样占 2 QPS 限流名额），
+// 单个 Key 积分不足或认证失败后的冷却时长：冷却内不再拿它发请求（失败的请求同样占限流名额），
 // 到期自动重新纳入尝试，充值后不必重启服务
 const KEY_COOLDOWN_MS = 10 * 60_000;
 
@@ -180,9 +195,32 @@ export interface WindDoc {
   doc_type: string;
 }
 
+/** 万得 MCP 全局限流的每秒请求数（QPS），仅用于 WindMCPClient.limiter：取自 .env 的 WIND_API_QPS，
+ * 可为小数（1.5 即 2 秒内最多 3 次）；未配置用默认值，配置非法（非正数 / 小数超过 3 位）时告警并回退默认值 */
+export const WIND_API_QPS_DEFAULT = 2;
+const windApiQps = parseWindApiQps(process.env.WIND_API_QPS);
+export const WIND_API_QPS = windApiQps.qps;
+
+/** fromEnv 表示取自配置；未配置或配置无效回退默认值时为 false */
+function parseWindApiQps(raw: string | undefined): { qps: number; fromEnv: boolean } {
+  const text = (raw ?? "").trim();
+  if (!text) return { qps: WIND_API_QPS_DEFAULT, fromEnv: false };
+  const value = Number(text);
+  if (!qpsToWindow(value)) {
+    console.warn(`[wind] WIND_API_QPS 配置无效（须为正数、小数不超过 3 位，如 2 或 1.5），改用默认值 ${WIND_API_QPS_DEFAULT} QPS`);
+    return { qps: WIND_API_QPS_DEFAULT, fromEnv: false };
+  }
+  return { qps: value, fromEnv: true };
+}
+
+const windQpsWindow = qpsToWindow(WIND_API_QPS)!;
+console.log(
+  `[wind] 万得 MCP 限流 ${WIND_API_QPS} QPS（${windApiQps.fromEnv ? "WIND_API_QPS" : "默认值"}）：${windQpsWindow.windowMs / 1000} 秒内最多 ${windQpsWindow.maxCalls} 次`
+);
+
 export class WindMCPClient {
   // 万得 MCP 全局限流（跨服务/实例共享），名额在 rpc 里取
-  private static readonly limiter = new RateLimiter(2, 1000);
+  private static readonly limiter = RateLimiter.perSecond(WIND_API_QPS);
   private id = 0;
 
   // Key 不在构造时固定：每次请求向 Key 池取当前该用的那个，积分不足时由 rpc 换 Key 重发
@@ -242,7 +280,7 @@ export class WindMCPClient {
 
   /** 发送请求并经 read 提取结果；当前 Key 积分不足或认证失败时换列表里的下一个 Key 重发同一条请求，其余错误原样上抛。 */
   private async rpc<T>(method: string, params: Record<string, unknown>, read: (result: any) => T): Promise<T> {
-    // 万得 MCP 全局限流（跨服务/实例共享）：QPS ≤ 2，避免触发套餐「每秒请求频率超过限制」。
+    // 万得 MCP 全局限流（跨服务/实例共享）：每秒请求数取 WIND_API_QPS（默认 2），避免触发套餐「每秒请求频率超过限制」。
     // 名额要排在取 Key 之前：排队期间同批请求可能已判定某个 Key 欠费，先取 Key 会多白发一次请求
     for (;;) {
       await WindMCPClient.limiter.acquire();
@@ -383,9 +421,12 @@ const numOrNullW = (v: unknown): number | null => {
 export interface WindHoldingConsensus {
   consensus: WindConsensusData | null;
   error: string | null; // 该持仓的抓取错误（如积分不足），null 表示正常
+  /** 非股票（ETF/LOF 等）：该工具只接受股票代码，未发起抓取 */
+  skipped?: boolean;
 }
 
-/** 逐持仓并发查机构一致预期（vserver_stock_research，1 次/持仓） */
+/** 逐持仓并发查机构一致预期（vserver_stock_research，1 次/持仓）。
+ * 非股票不调用（stock_get_company_earnings_estimate 会报「不是一个有效的股票代码」），结果里对应 skipped 条目 */
 export async function fetchWindConsensus(
   holdings: Array<{ code: string; name: string }>,
   opts: { concurrency?: number } = {}
@@ -394,8 +435,12 @@ export async function fetchWindConsensus(
   const client = new WindMCPClient(WIND_STOCK_RESEARCH_ENDPOINT);
   const concurrency = opts.concurrency ?? 2;
   const result = new Map<string, WindHoldingConsensus>();
-  for (let i = 0; i < holdings.length; i += concurrency) {
-    const batch = holdings.slice(i, i + concurrency);
+  for (const h of holdings) {
+    if (!isStockCode(h.code)) result.set(h.code, { consensus: null, error: null, skipped: true });
+  }
+  const targets = holdings.filter((h) => !result.has(h.code));
+  for (let i = 0; i < targets.length; i += concurrency) {
+    const batch = targets.slice(i, i + concurrency);
     await Promise.all(
       batch.map(async (h) => {
         const windCode = toWindCode(h.code);

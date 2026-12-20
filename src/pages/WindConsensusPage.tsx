@@ -109,17 +109,22 @@ function ConsensusRow({
             {c.rating}
           </span>
         )}
-        <Button
-          size="small"
-          variant="outline"
-          loading={singleLoading}
-          onClick={() => onRefreshOne(entry.code)}
-          style={{ marginLeft: "auto" }}
-        >
-          单独刷新
-        </Button>
+        {/* 非股票不抓取，没有可刷新的内容 */}
+        {!entry.unsupported && (
+          <Button
+            size="small"
+            variant="outline"
+            loading={singleLoading}
+            onClick={() => onRefreshOne(entry.code)}
+            style={{ marginLeft: "auto" }}
+          >
+            单独刷新
+          </Button>
+        )}
       </div>
-      {c ? (
+      {entry.unsupported ? (
+        <div style={{ fontSize: 13, color: "var(--td-text-color-secondary)" }}>Wind一致预期仅支持股票</div>
+      ) : c ? (
         <div>
           {entry.error && (
             <div style={{ fontSize: 12, color: "var(--td-error-color-6)", marginBottom: 6 }}>
@@ -158,7 +163,8 @@ function ConsensusRow({
   );
 }
 
-/** Wind 一致预期：每只持仓展示万得 MCP 的机构一致预期（stock_get_company_earnings_estimate）。
+/** Wind 一致预期：每只持仓展示万得 MCP 的机构一致预期（stock_get_company_earnings_estimate），
+ * 非股票持仓（ETF/LOF 等）只提示「Wind一致预期仅支持股票」。
  * 页面加载优先读当日快照（缺失持仓仅补抓）；右上角刷新强制实时抓取并更新当日快照；可选日期读历史快照。
  * 实时抓取较慢，用请求序号防慢返回覆盖。 */
 export default function WindConsensusPage() {

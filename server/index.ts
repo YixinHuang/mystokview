@@ -31,7 +31,7 @@ import {
   localDate,
 } from "./db.js";
 import { fetchQuotes, checkAuth, isWestockInstalled, searchCode, fetchNews, fetchNewsDetail, fetchTechnical, fetchConsensus, fetchReports, fetchReportDetail, fetchFundFlow, fetchBlockMargin, fetchTradeCalendar, type Quote } from "./market.js";
-import { WindMCPClient, fetchWindNews, fetchWindConsensus, fetchWindRisk, fetchWindEvents, fetchWindMoneyFlow, fetchWindToolData, fetchWindBiasPsy, loadWindApiKey, WIND_MCP_ENDPOINT, windKeysExhaustedNotice, resetWindKeysIfExhausted } from "./windMcp.js";
+import { WindMCPClient, fetchWindNews, fetchWindConsensus, fetchWindRisk, fetchWindEvents, fetchWindMoneyFlow, fetchWindToolData, fetchWindBiasPsy, isStockCode, loadWindApiKey, WIND_MCP_ENDPOINT, windKeysExhaustedNotice, resetWindKeysIfExhausted } from "./windMcp.js";
 import type { WindToolHoldingResult } from "./windMcp.js";
 import { pickSnapshotLoadDate, shiftDate, summarizeTradeDates, summarizeTradeDays, type TradeDaySummary } from "./tradeDay.js";
 import { runHousekeeperTurn, type AgentStreamEvent } from "./agent.js";
@@ -936,6 +936,16 @@ app.get("/api/wind-news", async (req, res) => {
   }
 });
 
+/** Wind 一致预期的响应条目：非股票（ETF/LOF 等）带 unsupported，不展示库里残留的抓取错误
+ * （该工具只接受股票代码，以前把 ETF 传给万得留下的「不是一个有效的股票代码」） */
+function windConsensusItems(rows: HoldingRow[], snaps: Map<string, any>) {
+  return rows.map((r) => {
+    const unsupported = !isStockCode(r.code);
+    const p = unsupported ? undefined : snaps.get(r.code);
+    return { code: r.code, name: r.name, consensus: p?.consensus ?? null, error: p?.error || null, unsupported };
+  });
+}
+
 // Wind 一致预期：万得 MCP stock_get_company_earnings_estimate（机构一致预期/评级/盈利预测）。
 // 加载时优先读当日快照（缺失持仓才补抓）；force=1 强制全量实时抓取并更新当日快照；?date= 读历史
 const windConsensusRoute = getRoute("/api/wind-consensus", async (req, res) => {
@@ -946,15 +956,7 @@ const windConsensusRoute = getRoute("/api/wind-consensus", async (req, res) => {
     if (SNAP_DATE_RE.test(queryDate)) {
       const snaps = windConsensusSnapshotRepo.getByDate(queryDate);
       return res.json({
-        items: rows.map((r) => {
-          const p = snaps.get(r.code);
-          return {
-            code: r.code,
-            name: r.name,
-            consensus: p?.consensus ?? null,
-            error: p?.error || null,
-          };
-        }),
+        items: windConsensusItems(rows, snaps),
         date: queryDate,
         fromDb: true,
         snapshotDate: queryDate,
@@ -991,11 +993,7 @@ const windConsensusRoute = getRoute("/api/wind-consensus", async (req, res) => {
       // noData 且库中有历史时返回的就是最近日期快照视图，按实际标注 fromDb/isHistorical，前端才能显示历史提示而不误标「上次刷新」
       const dates = windConsensusSnapshotRepo.listDates();
       const viewDate = payload ? today : dates[0] ?? today;
-      const snaps = windConsensusSnapshotRepo.getByDate(viewDate);
-      const items = rows.map((r) => {
-        const p = snaps.get(r.code);
-        return { code: r.code, name: r.name, consensus: p?.consensus ?? null, error: p?.error || null };
-      });
+      const items = windConsensusItems(rows, windConsensusSnapshotRepo.getByDate(viewDate));
       return res.json({
         items,
         date: payload ? today : dates.length > 0 ? viewDate : null,
@@ -1016,17 +1014,8 @@ const windConsensusRoute = getRoute("/api/wind-consensus", async (req, res) => {
       const dates = windConsensusSnapshotRepo.listDates();
       if (dates.length > 0) {
         const latest = dates[0];
-        const snaps = windConsensusSnapshotRepo.getByDate(latest);
         return res.json({
-          items: rows.map((r) => {
-            const p = snaps.get(r.code);
-            return {
-              code: r.code,
-              name: r.name,
-              consensus: p?.consensus ?? null,
-              error: p?.error || null,
-            };
-          }),
+          items: windConsensusItems(rows, windConsensusSnapshotRepo.getByDate(latest)),
           date: latest,
           fromDb: true,
           snapshotDate: latest,
@@ -1048,6 +1037,7 @@ const windConsensusRoute = getRoute("/api/wind-consensus", async (req, res) => {
       );
       // payload 附带 per-holding 错误（空串表示无错误，可覆盖旧错误）；抓取失败仅存错误不清数据（合并写保留旧 consensus）
       // 若当日已有旧错误记录且本次未报错（即便确认无数据），也写回空 error 以免残留过期报错
+      // 非股票（skipped）不抓取，同样只借这一步清掉当日残留的旧错误
       const prevToday = windConsensusSnapshotRepo.getByDate(today);
       const snapshots = rows
         .map((r) => {
@@ -1065,18 +1055,8 @@ const windConsensusRoute = getRoute("/api/wind-consensus", async (req, res) => {
       topError = String(e?.message ?? e);
     }
 
-    const snaps = windConsensusSnapshotRepo.getByDate(today);
-    const items = rows.map((r) => {
-      const p = snaps.get(r.code);
-      return {
-        code: r.code,
-        name: r.name,
-        consensus: p?.consensus ?? null,
-        error: p?.error || null,
-      };
-    });
     res.json({
-      items,
+      items: windConsensusItems(rows, windConsensusSnapshotRepo.getByDate(today)),
       date: null,
       fromDb: false,
       snapshotDate: today,
@@ -1449,7 +1429,8 @@ const windMoneyFlowRoute = getRoute("/api/wind-moneyflow", async (req, res) => {
 // 返回注册的处理函数，供批量处理在进程内调用
 
 /** 全量刷新抓取成功后，把本次的逐持仓结果挂到 res.locals（不进响应体），供批量处理判定结果。
- * Wind 各路由响应里的 items 是合并了当日旧快照的视图，反映不了「本次」是否抓到 */
+ * Wind 各路由响应里的 items 是合并了当日旧快照的视图，反映不了「本次」是否抓到。
+ * 条目上的 skipped 等标记原样带过去：批量处理据此把不适用的持仓（如非股票没有一致预期）排除在判定之外 */
 function markFresh(res: Response, rows: HoldingRow[], entries: Map<string, { error: string | null }>) {
   res.locals.batchFresh = rows.map((r) => ({ code: r.code, name: r.name, ...(entries.get(r.code) ?? { error: null }) }));
 }
@@ -1658,7 +1639,7 @@ const windProfileRoute = windToolRoute("/api/wind-profile", windProfileSnapshotR
 const nonEmpty = (v: unknown): boolean =>
   v !== null && v !== undefined && (typeof v !== "object" || Object.keys(v).length > 0);
 
-/** Wind 快照路由的批量调用：KEY 列表全部冷却中时不再联网（失败的请求同样占 2 QPS 名额），直接判失败 */
+/** Wind 快照路由的批量调用：KEY 列表全部冷却中时不再联网（失败的请求同样占限流名额），直接判失败 */
 async function callWindRoute(route: RequestHandler) {
   const exhausted = windKeysExhaustedNotice();
   if (exhausted) throw new Error(exhausted);

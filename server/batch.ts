@@ -10,7 +10,7 @@ export type BatchState = "pending" | "running" | "success" | "partial" | "failed
 
 /** 一次刷新的结果：holdings 为本次抓取的逐持仓结果（error 为该持仓的报错，其余字段供 hasData 判断） */
 export interface BatchRefreshOutcome {
-  holdings: Array<{ code: string; name: string; error?: string | null }>;
+  holdings: Array<{ code: string; name: string; error?: string | null; skipped?: boolean }>; // skipped：不适用（如非股票），未抓取
   error?: string | null; // 整体性原因（限频 / 未配置 Key / KEY 全部冷却的统一提示）
   authRequired?: boolean;
   authUrl?: string | null;
@@ -119,7 +119,8 @@ const clip = (s: string) => (s.length > MAX_TEXT ? `${s.slice(0, MAX_TEXT)}…` 
 const timeStr = (d = new Date()) => d.toLocaleTimeString("zh-CN", { hour12: false });
 
 /** 判定一个主应用的处理结果：全部持仓都抓到数据为成功，抓到一部分为部分完成，
- * 一只都没有（未授权 / 未配置 Key / 全部报错）为失败。只看本次抓取，库里当日已有的旧快照不算数 */
+ * 一只都没有（未授权 / 未配置 Key / 全部报错）为失败。只看本次抓取，库里当日已有的旧快照不算数。
+ * 标了 skipped 的持仓（如非股票没有一致预期）不适用，不参与判定，只在说明里点名 */
 function judgeApp(
   app: BatchApp,
   outcome: BatchRefreshOutcome,
@@ -129,19 +130,23 @@ function judgeApp(
   const ok: any[] = [];
   const nodata: any[] = [];
   const errors: Array<{ name: string; message: string }> = [];
+  const skipped: any[] = [];
   for (const h of holdings) {
     const message = typeof h?.error === "string" ? h.error.trim() : "";
-    if (message) errors.push({ name: String(h.name ?? h.code ?? ""), message: clip(message) });
+    if (h?.skipped) skipped.push(h);
+    else if (message) errors.push({ name: String(h.name ?? h.code ?? ""), message: clip(message) });
     else if (app.hasData(h)) ok.push(h);
     else nodata.push(h);
   }
+  const judged = holdings.length - skipped.length; // 实际抓取的持仓数
+  // 没有可抓取的持仓（全是不适用的）不算失败
   const state: BatchState =
-    holdings.length > 0 && ok.length === holdings.length ? "success" : ok.length > 0 ? "partial" : "failed";
+    judged === 0 ? (skipped.length > 0 ? "success" : "failed") : ok.length === judged ? "success" : ok.length > 0 ? "partial" : "failed";
 
   const names = (list: any[]) => list.map((h) => h.name ?? h.code ?? "").join("、");
   // 整体性原因（未授权 / 未配置 Key / 限频与 KEY 全部冷却的统一提示）排在持仓明细前面
   const topError = typeof outcome.error === "string" ? outcome.error.trim() : "";
-  const detail: string[] = [holdings.length === 0 ? "未返回任何持仓数据" : `已更新 ${ok.length}/${holdings.length} 只`];
+  const detail: string[] = [holdings.length === 0 ? "未返回任何持仓数据" : `已更新 ${ok.length}/${judged} 只`];
   if (outcome.authRequired) detail.push("westock 未授权，请先完成授权");
   if (topError) detail.push(clip(topError));
   if (nodata.length > 0) detail.push(`未查到数据（${nodata.length} 只）：${names(nodata)}`);
@@ -158,10 +163,11 @@ function judgeApp(
       detail.push(`报错（${errors.length} 只）：${who}${messages[0]}`);
     } else detail.push(`报错：${errors.map((e) => `${e.name}（${e.message}）`).join("；")}`);
   }
+  if (skipped.length > 0) detail.push(`非股票不适用（${skipped.length} 只）：${names(skipped)}`);
 
   return {
     state,
-    total: holdings.length,
+    total: judged,
     ok: ok.length,
     detail,
     // 一只都没抓到说明本次没有写入数据，不给快照日期

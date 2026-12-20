@@ -256,6 +256,7 @@ export interface WindConsensusEntry {
   name: string;
   consensus: WindConsensusData | null;
   error: string | null;
+  unsupported: boolean; // 非股票（ETF/LOF 等）：万得一致预期仅支持股票，不抓取
 }
 
 export interface WindConsensusPayload {
