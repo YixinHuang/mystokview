@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Button, Card, Input, Tag, MessagePlugin, Space } from "tdesign-react";
 import { SendIcon } from "tdesign-icons-react";
+import MarkdownView from "../components/MarkdownView";
 import type { ChatMessage } from "../types";
 
 const SESSION_ID = "housekeeper";
@@ -38,7 +39,7 @@ export default function ChatPage() {
     listRef.current?.scrollTo({ top: listRef.current.scrollHeight });
   }, [messages]);
 
-  const patchLastAssistant = (fn: (m: ChatMessage) => ChatMessage) => {
+  const patchLastAssistant = useCallback((fn: (m: ChatMessage) => ChatMessage) => {
     setMessages((prev) => {
       const next = [...prev];
       for (let i = next.length - 1; i >= 0; i--) {
@@ -49,7 +50,7 @@ export default function ChatPage() {
       }
       return next;
     });
-  };
+  }, []);
 
   const send = async (text?: string) => {
     const content = (text ?? input).trim();
@@ -92,7 +93,8 @@ export default function ChatPage() {
             continue;
           }
           if (ev.type === "text" && ev.text) {
-            patchLastAssistant((m) => ({ ...m, content: m.content ? m.content + "\n" + ev.text : ev.text }));
+            // 块级段落间以空行拼接，避免前一块 Markdown 表格把下一块正文吸成表格行（与后端落库分隔符一致）
+            patchLastAssistant((m) => ({ ...m, content: m.content ? m.content + "\n\n" + ev.text : ev.text }));
           } else if (ev.type === "tool" && ev.toolName) {
             patchLastAssistant((m) => ({ ...m, tools: [...(m.tools ?? []), ev.toolName] }));
           } else if (ev.type === "error") {
@@ -118,7 +120,8 @@ export default function ChatPage() {
   };
 
   return (
-    <div style={{ maxWidth: 900, margin: "0 auto", height: "calc(100vh - 40px)", display: "flex", flexDirection: "column" }}>
+    // 上限 1000（与智能分析页一致）：助手回复以 Markdown 表格为主，宽持仓表不折行约需 870px
+    <div style={{ maxWidth: 1000, margin: "0 auto", height: "calc(100vh - 40px)", display: "flex", flexDirection: "column" }}>
       <h2 style={{ margin: "0 0 12px" }}>持仓管家</h2>
       <Card bordered style={{ flex: 1, display: "flex", flexDirection: "column", overflow: "hidden" }} bodyStyle={{ flex: 1, display: "flex", flexDirection: "column", overflow: "hidden" }}>
         <div ref={listRef} style={{ flex: 1, overflow: "auto", padding: "8px 4px" }}>
@@ -149,9 +152,15 @@ export default function ChatPage() {
                 margin: "10px 0",
               }}
             >
-              <div style={{ maxWidth: "78%" }}>
+              <div style={{ maxWidth: m.role === "user" ? "78%" : "100%" }}>
                 <div className={m.role === "user" ? "chat-bubble-user" : "chat-bubble-assistant"}>
-                  {m.content || (streaming && i === messages.length - 1 ? "正在思考…" : "")}
+                  {m.role === "user" ? (
+                    m.content
+                  ) : (
+                    <MarkdownView
+                      content={m.content || (streaming && i === messages.length - 1 ? "正在思考…" : "")}
+                    />
+                  )}
                 </div>
                 {(m.chatdate || (m.tools && m.tools.length > 0)) && (
                   <div style={{ marginTop: 4, display: "flex", gap: 4, alignItems: "center" }}>

@@ -6,7 +6,7 @@
   "engines": {
     "node": ">=18"
   },
-  "description": "我的持仓 - 基于 CodeBuddy Agent SDK 的股票持仓管理 Web 应用",
+  "description": "MyStokView（我的股票）- A股/ETF 持仓管理 Web 应用，内置持仓管家与智能分析双 AI 助手",
   "scripts": {
     "dev": "concurrently -k \"npm:dev:server\" \"npm:dev:client\"",
     "dev:server": "tsx watch server/index.ts",

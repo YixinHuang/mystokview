@@ -1,4 +1,6 @@
 import "dotenv/config";
+import "./tz.js";
+import { shanghaiDate } from "./tz.js";
 import express, { type Request, type RequestHandler, type Response } from "express";
 import cors from "cors";
 import path from "path";
@@ -30,10 +32,10 @@ import {
   type HoldingRow,
   localDate,
 } from "./db.js";
-import { fetchQuotes, checkAuth, isWestockInstalled, searchCode, fetchNews, fetchNewsDetail, fetchTechnical, fetchConsensus, fetchReports, fetchReportDetail, fetchFundFlow, fetchBlockMargin, fetchTradeCalendar, type Quote } from "./market.js";
+import { fetchQuotes, checkAuth, isWestockInstalled, searchCode, fetchNews, fetchNewsDetail, fetchTechnical, fetchConsensus, fetchReports, fetchReportDetail, fetchFundFlow, fetchBlockMargin, fetchTradeCalendar, WestockAuthError, type Quote } from "./market.js";
 import { WindMCPClient, fetchWindNews, fetchWindConsensus, fetchWindRisk, fetchWindEvents, fetchWindMoneyFlow, fetchWindToolData, fetchWindBiasPsy, isStockCode, loadWindApiKey, WIND_MCP_ENDPOINT, windKeysExhaustedNotice, resetWindKeysIfExhausted } from "./windMcp.js";
 import type { WindToolHoldingResult } from "./windMcp.js";
-import { pickSnapshotLoadDate, shiftDate, summarizeTradeDates, summarizeTradeDays, type TradeDaySummary } from "./tradeDay.js";
+import { checkTradeDateCoverage, pickSnapshotLoadDate, shiftDate, summarizeTradeDates, summarizeTradeDays, type TradeDaySummary } from "./tradeDay.js";
 import { runHousekeeperTurn, type AgentStreamEvent } from "./agent.js";
 import { runAnalyzerTurn } from "./myagent.js";
 import { stockAnalysisMarkdown, type StockAnalysisSection, type StockAnalysisPayload } from "./stockAnalysisMd.js";
@@ -47,6 +49,10 @@ const portRaw = Number(process.env.PORT || 3001);
 const PORT = Number.isFinite(portRaw) && portRaw > 0 ? portRaw : 3001;
 
 seedIfEmpty();
+
+// 启动预检：检查本地交易日表覆盖范围，超出区间时提醒追加（否则将退化推断、不含法定节假日）
+const tradeDateWarn = checkTradeDateCoverage(localDate(), tradeDateRepo.range());
+if (tradeDateWarn) console.warn(tradeDateWarn);
 
 // 启动预检：检测行情源 westock 的安装与授权状态，给出明确引导
 (async () => {
@@ -81,12 +87,9 @@ function getRoute(path: string, handler: RequestHandler): RequestHandler {
   return handler;
 }
 
-// 历史快照通用：?date= 合法性校验与快照日期（抓取当日）
+// 历史快照通用：?date= 合法性校验与快照日期（抓取当日，固定北京时间 Asia/Shanghai）
 const SNAP_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const todayStr = () => {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-};
+const todayStr = () => shanghaiDate();
 
 interface HoldingComputed extends HoldingRow {
   price: number | null;
@@ -178,7 +181,8 @@ app.post("/api/holdings", async (req, res) => {
     if (!Number.isFinite(cost) || cost < 0) {
       return res.status(400).json({ error: "cost_price 必须为不小于 0 的数字" });
     }
-    if (open_date !== undefined && open_date !== null && String(open_date).trim() !== "" && !SNAP_DATE_RE.test(String(open_date).trim())) {
+    const openDateStr = open_date !== undefined && open_date !== null ? String(open_date).trim() : "";
+    if (openDateStr && !SNAP_DATE_RE.test(openDateStr)) {
       return res.status(400).json({ error: "open_date 格式须为 YYYY-MM-DD" });
     }
     let code = String(rawCode ?? "").trim();
@@ -201,10 +205,13 @@ app.post("/api/holdings", async (req, res) => {
       code, name,
       quantity: qty,
       cost_price: cost,
-      open_date: open_date ? String(open_date) : undefined,
+      open_date: openDateStr || undefined,
     });
     res.status(201).json(row);
   } catch (e: any) {
+    if (e instanceof WestockAuthError) {
+      return res.status(401).json({ error: e.message, authRequired: true, authUrl: e.authUrl });
+    }
     res.status(500).json({ error: String(e?.message ?? e) });
   }
 });
@@ -281,6 +288,9 @@ app.get("/api/search", async (req, res) => {
   try {
     res.json(await searchCode(q));
   } catch (e: any) {
+    if (e instanceof WestockAuthError) {
+      return res.status(401).json({ error: e.message, authRequired: true, authUrl: e.authUrl });
+    }
     res.status(500).json({ error: String(e?.message ?? e) });
   }
 });
@@ -741,6 +751,19 @@ function summarizeWindErrors(
   return `${allFailed ? "全部" : "部分"}刷新失败（${errors.length}/${rows.length} 只）：${summary}`;
 }
 
+/** 读库视图（非 ?date= 历史回看）的顶层错误提示：KEY 列表全部冷却时优先给统一提示；
+ * 否则若库内快照残留抓取错误（如欠费/401 后重启服务再打开页面），一并汇总提示 */
+function windReadError(items: Array<{ error?: string | null }>): string | null {
+  const exhausted = windKeysExhaustedNotice();
+  if (exhausted) return exhausted;
+  const errors = items.map((i) => i.error?.trim()).filter((s): s is string => Boolean(s));
+  if (errors.length === 0) return null;
+  const unique = [...new Set(errors)];
+  const summary =
+    unique.length === 1 ? unique[0] : unique.slice(0, 3).join("；") + (unique.length > 3 ? " 等" : "");
+  return `快照中存在 ${errors.length} 只持仓抓取失败：${summary}`;
+}
+
 // Wind 新闻：万得 MCP（get_financial_news + get_company_announcements）。
 // 加载时优先读当日快照（缺失持仓才补抓）；force=1 强制全量实时抓取并更新当日快照；?date= 读历史
 app.get("/api/wind-news", async (req, res) => {
@@ -863,18 +886,19 @@ app.get("/api/wind-news", async (req, res) => {
       if (dates.length > 0) {
         const latest = dates[0];
         const snaps = windNewsSnapshotRepo.getByDate(latest);
+        const items = rows.map((r) => {
+          const p = snaps.get(r.code);
+          return { code: r.code, name: r.name, news: p?.news ?? [], announcements: p?.announcements ?? [], error: p?.error || null };
+        });
         return res.json({
-          items: rows.map((r) => {
-            const p = snaps.get(r.code);
-            return { code: r.code, name: r.name, news: p?.news ?? [], announcements: p?.announcements ?? [], error: p?.error || null };
-          }),
+          items,
           date: latest,
           fromDb: true,
           snapshotDate: latest,
           isHistorical: latest !== today,
           availableDates: dates,
           configMissing: false,
-          error: null,
+          error: windReadError(items),
         });
       }
     }
@@ -1015,15 +1039,16 @@ const windConsensusRoute = getRoute("/api/wind-consensus", async (req, res) => {
       const dates = windConsensusSnapshotRepo.listDates();
       if (dates.length > 0) {
         const latest = dates[0];
+        const items = windConsensusItems(rows, windConsensusSnapshotRepo.getByDate(latest));
         return res.json({
-          items: windConsensusItems(rows, windConsensusSnapshotRepo.getByDate(latest)),
+          items,
           date: latest,
           fromDb: true,
           snapshotDate: latest,
           isHistorical: latest !== today,
           availableDates: dates,
           configMissing: false,
-          error: null,
+          error: windReadError(items),
         });
       }
     }
@@ -1148,18 +1173,19 @@ const windRiskRoute = getRoute("/api/wind-risk", async (req, res) => {
       if (dates.length > 0) {
         const latest = dates[0];
         const snaps = windRiskSnapshotRepo.getByDate(latest);
+        const items = rows.map((r) => {
+          const p = snaps.get(r.code);
+          return { code: r.code, name: r.name, tables: p?.tables ?? [], error: p?.error || null };
+        });
         return res.json({
-          items: rows.map((r) => {
-            const p = snaps.get(r.code);
-            return { code: r.code, name: r.name, tables: p?.tables ?? [], error: p?.error || null };
-          }),
+          items,
           date: latest,
           fromDb: true,
           snapshotDate: latest,
           isHistorical: latest !== today,
           availableDates: dates,
           configMissing: false,
-          error: null,
+          error: windReadError(items),
         });
       }
     }
@@ -1287,18 +1313,19 @@ const windEventsRoute = getRoute("/api/wind-events", async (req, res) => {
       if (dates.length > 0) {
         const latest = dates[0];
         const snaps = windEventsSnapshotRepo.getByDate(latest);
+        const items = rows.map((r) => {
+          const p = snaps.get(r.code);
+          return { code: r.code, name: r.name, tables: p?.tables ?? [], error: p?.error || null };
+        });
         return res.json({
-          items: rows.map((r) => {
-            const p = snaps.get(r.code);
-            return { code: r.code, name: r.name, tables: p?.tables ?? [], error: p?.error || null };
-          }),
+          items,
           date: latest,
           fromDb: true,
           snapshotDate: latest,
           isHistorical: latest !== today,
           availableDates: dates,
           configMissing: false,
-          error: null,
+          error: windReadError(items),
         });
       }
     }
@@ -1359,19 +1386,20 @@ const windMoneyFlowRoute = getRoute("/api/wind-moneyflow", async (req, res) => {
     const queryDate = String(req.query.date ?? "").trim();
 
     /** 读某一天的本地快照（不调万得 MCP）；date 为 null 表示库里没有可读的快照，各项数据置空 */
-    const fromSnapshot = (date: string | null, extra: Record<string, unknown> = {}) => {
+    const fromSnapshot = (date: string | null, extra: Record<string, unknown> = {}, includeReadError = false) => {
       const snaps = date ? windMoneyFlowSnapshotRepo.getByDate(date) : null;
+      const items = rows.map((r) => {
+        const p = snaps?.get(r.code);
+        return { code: r.code, name: r.name, moneyflow: p?.moneyflow ?? null, error: p?.error || null };
+      });
       return {
-        items: rows.map((r) => {
-          const p = snaps?.get(r.code);
-          return { code: r.code, name: r.name, moneyflow: p?.moneyflow ?? null, error: p?.error || null };
-        }),
+        items,
         date,
         fromDb: true,
         snapshotDate: date,
         availableDates: windMoneyFlowSnapshotRepo.listDates(),
         configMissing: false,
-        error: null,
+        error: includeReadError ? windReadError(items) : null,
         ...extra,
       };
     };
@@ -1379,7 +1407,7 @@ const windMoneyFlowRoute = getRoute("/api/wind-moneyflow", async (req, res) => {
 
     // 走到联机分支的只有两种情况：刷新按钮（force=1），或今日为交易日而库里还没有当日快照——此时全量抓取
     const plan = await snapshotLoadPlan(windMoneyFlowSnapshotRepo, req.query.force === "1");
-    if (plan) return res.json(fromSnapshot(plan.loadDate, plan));
+    if (plan) return res.json(fromSnapshot(plan.loadDate, plan, true));
 
     let configMissing = false;
     let topError: string | null = null;
@@ -1554,18 +1582,19 @@ function windToolRoute(
       if (!force && dates.length > 0) {
         const latest = dates[0];
         const snaps = repo.getByDate(latest);
+        const items = rows.map((r) => {
+          const p = snaps.get(r.code);
+          return { code: r.code, name: r.name, data: p?.data ?? null, error: p?.error || null };
+        });
         return res.json({
-          items: rows.map((r) => {
-            const p = snaps.get(r.code);
-            return { code: r.code, name: r.name, data: p?.data ?? null, error: p?.error || null };
-          }),
+          items,
           date: latest,
           fromDb: true,
           snapshotDate: latest,
           isHistorical: latest !== today,
           availableDates: dates,
           configMissing: false,
-          error: null,
+          error: windReadError(items),
         });
       }
 
@@ -1742,25 +1771,26 @@ app.get("/api/batch/status", (_req, res) => {
 type StockAnalysisSource = { key: string; label: string; repo: SnapshotRepo };
 
 // 第一步：按所选日期精确匹配（行情缓存 quote_cache 另行核对日期，见 quoteAnalysisSection；
-// Wind 技术分析所选日期无快照时回退到库内最近一次快照，见 windTechnicalSection）
+// Wind 技术分析所选日期无快照时回退到不晚于所选日期的最近一次快照，见 windTechnicalSection）
 const STOCK_ANALYSIS_EXACT: StockAnalysisSource[] = [
   { key: "wind_moneyflow_snapshots", label: "Wind资金流向", repo: windMoneyFlowSnapshotRepo },
 ];
 
-/** Wind 技术分析分区：所选日期无快照（如周末、当天尚未刷新）时取该股票在库内最近一次快照 */
+/** Wind 技术分析分区：所选日期无快照（如周末、当天尚未刷新）时取该股票在库内不晚于所选日期的最近一次快照 */
 function windTechnicalSection(code: string, date: string): StockAnalysisSection {
   const row =
-    windTechnicalSnapshotRepo.getByCodeDate(code, date) ?? windTechnicalSnapshotRepo.getLatestByCode(code);
+    windTechnicalSnapshotRepo.getByCodeDate(code, date) ??
+    windTechnicalSnapshotRepo.getLatestByCodeOnOrBefore(code, date);
   const section = toAnalysisSection(
     { key: "wind_technical_snapshots", label: "Wind技术分析" },
     row,
-    "所选日期无快照，库内也没有该股票的快照"
+    "所选日期及之前无快照"
   );
   if (!row || row.date === date) return section;
   return {
     ...section,
     fallback: true,
-    hint: section.has_data ? null : `所选日期无快照；库内最近一次（${row.date}）的快照未抓到数据`,
+    hint: section.has_data ? null : `所选日期无快照；不晚于所选日期的最近一次（${row.date}）快照未抓到数据`,
   };
 }
 // 第二步：各表取该股票在库中最近日期的快照
@@ -1787,7 +1817,7 @@ function toAnalysisSection(
   const base = { key: source.key, label: source.label };
   if (!row) return { ...base, date: null, has_data: false, data: null, error: null, hint: missingHint };
   const { error, ...data } = (row.payload ?? {}) as Record<string, unknown>;
-  const hasData = Object.values(data).some((v) => v !== null && v !== undefined);
+  const hasData = Object.values(data).some(nonEmpty);
   return {
     ...base,
     date: row.date,
@@ -1821,7 +1851,7 @@ app.get("/api/stock-analysis/holdings", (_req, res) => {
 });
 
 /** 个股分析汇总：只读本地库（不发起 westock / 万得 MCP 调用），汇总与导出接口共用。
- * 第一步 quote_cache / 资金流向按所选日期精确匹配，Wind 技术分析所选日期无快照时回退到库内最近一次；
+ * 第一步 quote_cache / 资金流向按所选日期精确匹配，Wind 技术分析所选日期无快照时回退到不晚于所选日期的最近一次；
  * 第二步其余研究类快照取库内最近日期。持仓中不存在该证券返回 null */
 function stockAnalysisPayload(code: string, date: string): StockAnalysisPayload | null {
   const holding = holdingRepo.getByCode(code);
@@ -1883,7 +1913,12 @@ async function loadTradeDaySummary(today: string): Promise<TradeDaySummary> {
   if (fromTable) return fromTable;
   // 向前取 30 天，足够跨过春节 / 国庆的最长连续休市
   const calendar = await fetchTradeCalendar(shiftDate(today, -30), today).catch(() => []);
-  return summarizeTradeDays(today, calendar);
+  const summary = summarizeTradeDays(today, calendar);
+  const warn = checkTradeDateCoverage(today, tradeDateRepo.range());
+  console.warn(
+    `${warn ?? `[trade-day] 今日（${today}）未命中本地交易日表`}（本次判定来源：${summary.source}${summary.source === "weekday" ? "，不含法定节假日" : ""}）`
+  );
+  return summary;
 }
 
 /** 今日的交易日信息：按日缓存，并缓存进行中的请求（同日并发只查一次 westock）。
@@ -1934,22 +1969,24 @@ function chatSseRoute(
     history: Array<{ role: string; content: string }>,
     signal?: AbortSignal
   ) => AsyncIterable<AgentStreamEvent>,
-  // text 事件的拼接语义：CodeBuddy 产出块级段落（事件间补换行）；自研引擎产出 token 级增量（换行已含在增量里，原样拼接）
-  textSep = "\n",
+  // text 事件的拼接语义：CodeBuddy 产出块级段落（事件间补空行，适配前端 Markdown 表格渲染）；自研引擎产出 token 级增量（换行已含在增量里，原样拼接）
+  textSep = "\n\n",
   // 自定义 history 处理器（智能分析按日期回看，见 analyzerHistory）；缺省为最近 50 条
-  historyHandler?: (req: Request, res: Response) => void
+  historyHandler?: (req: Request, res: Response) => void,
+  // 请求未传 sessionId 时的默认会话 ID（持仓管家为 default，智能分析与 analyzerHistory 对齐为 analyzer）
+  defaultSessionId = "default"
 ) {
   app.post(path, async (req, res) => {
-    const { sessionId = "default", message } = req.body ?? {};
+    const { sessionId, message } = req.body ?? {};
     // sessionId 非字符串时 better-sqlite3 绑定会抛同步异常，async 路由不被
     // Express 4 捕获 → unhandledRejection 直接杀死进程，必须先校验
-    if (typeof sessionId !== "string") {
+    if (sessionId !== undefined && sessionId !== null && typeof sessionId !== "string") {
       return res.status(400).json({ error: "sessionId 必须为字符串" });
     }
     if (!message || typeof message !== "string") {
       return res.status(400).json({ error: "message 必填" });
     }
-    const sid = sessionId.trim().slice(0, 200) || "default";
+    const sid = (sessionId ?? "").trim().slice(0, 200) || defaultSessionId;
 
     try {
       res.writeHead(200, {
@@ -2039,7 +2076,12 @@ function analyzerHistory(req: Request, res: Response) {
 chatSseRoute("/api/chat", runHousekeeperTurn);
 // 智能分析：独立 LLM 引擎（server/myagent.ts，OpenAI 兼容接口），与 CodeBuddy CLI 无关；
 // 历史接口按 chatdate 分组回看，读取逻辑与 Wind 一致预期等快照页一致
-chatSseRoute("/api/analyze", runAnalyzerTurn, "", analyzerHistory);
+chatSseRoute("/api/analyze", runAnalyzerTurn, "", analyzerHistory, "analyzer");
+
+// 未匹配任何已注册 /api/* 路由时统一返回 JSON 404，避免落入下方 SPA 兜底返回 200 + HTML
+app.use("/api", (_req, res) => {
+  res.status(404).json({ error: "API 接口不存在" });
+});
 
 // 生产模式：托管前端构建产物
 const distDir = path.join(__dirname, "..", "dist");

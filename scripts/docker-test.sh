@@ -21,12 +21,20 @@ docker rm -f "$CNAME" >/dev/null 2>&1 || true
 docker run -d --privileged --name "$CNAME" "$IMG"
 
 echo "== 等待 systemd 就绪 =="
+systemd_ready=0
 for i in $(seq 1 40); do
   if docker exec "$CNAME" test -d /run/systemd/system; then
-    echo "systemd ready (try $i)"; break
+    echo "systemd ready (try $i)"
+    systemd_ready=1
+    break
   fi
   sleep 2
 done
+if [ "$systemd_ready" -ne 1 ]; then
+  echo "ERROR: 等待 systemd 就绪超时（容器：${CNAME}），终止测试。" >&2
+  docker rm -f "$CNAME" >/dev/null 2>&1 || true
+  exit 1
+fi
 
 echo "== [3/6] 预处理：确保 curl/git（干净 ubuntu 可能缺失，install.sh 的 NodeSource 步骤依赖 curl）=="
 docker exec "$CNAME" bash -c "apt-get update >/dev/null 2>&1; apt-get install -y curl git >/dev/null 2>&1 || true"

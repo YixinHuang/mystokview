@@ -22,9 +22,16 @@ export default function AddHoldingDialog({ visible, onClose, onCreated }: Props)
   const [submitting, setSubmitting] = useState(false);
   const debounceRef = useRef<ReturnType<typeof setTimeout>>();
   const searchSeqRef = useRef(0);
+  const skipSearchForRef = useRef<string | null>(null);
 
   // 名称输入防抖搜索
   useEffect(() => {
+    // 选中候选回填名称时跳过一次防抖搜索，避免拿候选名再发一次多余的 /api/search
+    if (skipSearchForRef.current === keyword) {
+      skipSearchForRef.current = null;
+      return;
+    }
+    skipSearchForRef.current = null;
     // 清空关键词同样递增序号作废在途请求，否则旧候选会在清空后重新弹出
     const seq = ++searchSeqRef.current;
     if (debounceRef.current) clearTimeout(debounceRef.current);
@@ -39,7 +46,10 @@ export default function AddHoldingDialog({ visible, onClose, onCreated }: Props)
         const r = await fetch(`/api/search?q=${encodeURIComponent(keyword.trim())}`);
         const j = await r.json();
         // 响应序号守卫：慢的旧请求不得覆盖新关键词的结果
-        if (seq === searchSeqRef.current) setCandidates(Array.isArray(j) ? j : []);
+        if (seq === searchSeqRef.current) {
+          if (!r.ok && j?.error) MessagePlugin.warning(j.error);
+          setCandidates(Array.isArray(j) ? j : []);
+        }
       } catch {
         if (seq === searchSeqRef.current) setCandidates([]);
       } finally {
@@ -115,6 +125,7 @@ export default function AddHoldingDialog({ visible, onClose, onCreated }: Props)
             placeholder="输入名称或代码搜索，如：贵州茅台 / 600519"
             value={keyword}
             onChange={(v) => {
+              skipSearchForRef.current = null;
               setKeyword(String(v));
               setSelected(null);
             }}
@@ -135,9 +146,11 @@ export default function AddHoldingDialog({ visible, onClose, onCreated }: Props)
                     onMouseEnter={(e) => (e.currentTarget.style.background = "var(--td-bg-color-container-hover)")}
                     onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
                     onClick={() => {
+                      if (c.name !== keyword) skipSearchForRef.current = c.name;
                       setSelected(c);
                       setKeyword(c.name);
                       setCandidates([]);
+                      setSearching(false);
                     }}
                   >
                     <span>{c.name}</span>

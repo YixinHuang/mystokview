@@ -66,6 +66,20 @@ export function summarizeTradeDates(today: string, table: TradeDateLookup): Trad
   return { date: today, is_trading_day: latest === today, latest_trading_day: latest, source: "trandate" };
 }
 
+/** 启动或运行期检查本地交易日表 trandate 覆盖范围：今日不在表内（或表为空）时返回提醒文案，覆盖正常返回 null */
+export function checkTradeDateCoverage(today: string, range: { first: string; last: string } | null): string | null {
+  if (!range) {
+    return "[trade-day] 提醒：本地交易日表 trandate 为空，/api/trade-calendar 与快照页将回退 westock 日历或按工作日推断（不含法定节假日），请检查 server/db.ts 的 TRADE_DATE_GROUPS";
+  }
+  if (today > range.last) {
+    return `[trade-day] 提醒：今日（${today}）已超出本地交易日表 trandate 覆盖区间（${range.first} ~ ${range.last}），将回退 westock 日历或按工作日推断（不含法定节假日），请在 server/db.ts 的 TRADE_DATE_GROUPS 追加后续年份交易日`;
+  }
+  if (today < range.first) {
+    return `[trade-day] 提醒：今日（${today}）早于本地交易日表 trandate 覆盖区间（${range.first} ~ ${range.last}），将回退 westock 日历或按工作日推断（不含法定节假日）`;
+  }
+  return null;
+}
+
 /** 快照页加载（不带参数）时该读库内哪一天的快照，读不到（返回 null）才联机抓取：
  * 今日非交易日 → 库里最近一天的快照；今日为交易日 → 仅当库里有当日快照时读当日。
  * dates 为库内已有快照日期（降序） */

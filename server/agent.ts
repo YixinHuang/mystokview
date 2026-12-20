@@ -60,6 +60,11 @@ export interface AgentStreamEvent {
 }
 
 /** 发起一次持仓管家对话，返回 SSE 友好的异步事件流 */
+const AUTH_GUIDE_MESSAGE =
+  "持仓管家的 AI 引擎（CodeBuddy CLI）尚未登录。请任选一种方式完成鉴权后重试：\n" +
+  "1. 在终端执行：npx codebuddy login（按提示在浏览器完成登录）\n" +
+  "2. 或在项目根目录 .env 中配置 CODEBUDDY_API_KEY（从 CodeBuddy 控制台获取），然后重启后端服务";
+
 export async function* runHousekeeperTurn(
   userMessage: string,
   history: Array<{ role: string; content: string }>
@@ -88,33 +93,44 @@ export async function* runHousekeeperTurn(
       },
     });
 
+    let sawAuthText = false;
+    let sawNormalText = false;
+
     for await (const message of stream as AsyncIterable<any>) {
       if (message.type === "assistant") {
         const content = message.message?.content ?? [];
         for (const block of content) {
           if (block.type === "text" && block.text) {
-            // 过滤 CLI 原始英文认证报错（仅整块以该报错开头才丢弃，避免误伤恰好提及该短语的正常回复），统一由下方中文引导替代
-            if (/^authentication required/i.test(block.text.trim())) continue;
+            // 过滤 CLI 原始英文认证报错（仅整块以该报错开头才丢弃，避免误伤恰好提及该短语的正常回复）；
+            // 该路径不会抛异常进 catch，故在整轮无其它正文输出时由下方直接补中文登录引导
+            if (/^authentication required/i.test(block.text.trim())) {
+              sawAuthText = true;
+              continue;
+            }
+            sawNormalText = true;
             yield { type: "text", text: block.text };
           } else if (block.type === "tool_use") {
             yield { type: "tool", toolName: String(block.name ?? "tool") };
           }
         }
       } else if (message.type === "result") {
-        yield { type: "done" };
+        if (sawAuthText && !sawNormalText) {
+          yield { type: "error", error: AUTH_GUIDE_MESSAGE };
+        } else {
+          yield { type: "done" };
+        }
+        return;
       }
+    }
+    if (sawAuthText && !sawNormalText) {
+      yield { type: "error", error: AUTH_GUIDE_MESSAGE };
+      return;
     }
     yield { type: "done" };
   } catch (e: any) {
     const msg = String(e?.message ?? e);
     if (/authentication required/i.test(msg)) {
-      yield {
-        type: "error",
-        error:
-          "持仓管家的 AI 引擎（CodeBuddy CLI）尚未登录。请任选一种方式完成鉴权后重试：\n" +
-          "1. 在终端执行：npx codebuddy login（按提示在浏览器完成登录）\n" +
-          "2. 或在项目根目录 .env 中配置 CODEBUDDY_API_KEY（从 CodeBuddy 控制台获取），然后重启后端服务",
-      };
+      yield { type: "error", error: AUTH_GUIDE_MESSAGE };
     } else {
       yield { type: "error", error: `Agent 调用失败：${msg}` };
     }

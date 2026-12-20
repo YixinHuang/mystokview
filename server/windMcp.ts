@@ -218,6 +218,32 @@ console.log(
   `[wind] 万得 MCP 限流 ${WIND_API_QPS} QPS（${windApiQps.fromEnv ? "WIND_API_QPS" : "默认值"}）：${windQpsWindow.windowMs / 1000} 秒内最多 ${windQpsWindow.maxCalls} 次`
 );
 
+/** 将 fetch 网络异常与超时包装为可读中文提示，避免把裸英文 fetch failed / TimeoutError 透给用户 */
+export function formatWindFetchError(e: any): string {
+  const name = String(e?.name ?? "");
+  const msg = String(e?.message ?? e ?? "");
+  const causeCode = String(e?.cause?.code ?? "");
+  const causeMsg = String(e?.cause?.message ?? "");
+  const detail = causeCode || causeMsg || msg;
+  if (name === "TimeoutError" || /timed?\s?out|UND_ERR_CONNECT_TIMEOUT|connect timeout/i.test(`${msg} ${causeCode} ${causeMsg}`)) {
+    return "万得 MCP 响应超时，请稍后重试";
+  }
+  if (causeCode === "ECONNREFUSED" || /ECONNREFUSED/i.test(detail)) {
+    return "万得 MCP 无法连接（连接被拒绝），请检查网络或端点配置";
+  }
+  if (causeCode === "ENOTFOUND" || causeCode === "EAI_AGAIN" || /ENOTFOUND|EAI_AGAIN/i.test(detail)) {
+    return "万得 MCP 域名解析失败，请检查网络连接";
+  }
+  if (causeCode === "ECONNRESET" || causeCode === "UND_ERR_SOCKET" || /ECONNRESET|socket/i.test(detail)) {
+    return "万得 MCP 连接中断，请稍后重试";
+  }
+  if (e instanceof TypeError || /fetch failed|network|EHOSTUNREACH|ENETUNREACH|EPIPE/i.test(detail)) {
+    const reason = causeCode || causeMsg || (/^fetch failed$/i.test(msg.trim()) ? "" : msg);
+    return reason ? `万得 MCP 网络请求失败（${reason}），请检查网络连接` : "万得 MCP 网络请求失败，请检查网络连接";
+  }
+  return msg || "万得 MCP 请求失败";
+}
+
 export class WindMCPClient {
   // 万得 MCP 全局限流（跨服务/实例共享），名额在 rpc 里取
   private static readonly limiter = RateLimiter.perSecond(WIND_API_QPS);
@@ -229,17 +255,27 @@ export class WindMCPClient {
   /** 用指定 Key 发送一条 JSON-RPC 请求，解析 SSE 流或普通 JSON 并返回 result（出错抛异常）。限流名额由 rpc 取。 */
   private async send(apiKey: string, method: string, params: Record<string, unknown>): Promise<any> {
     this.id += 1;
-    const resp = await fetch(this.endpoint, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-        Accept: "application/json, text/event-stream",
-      },
-      body: JSON.stringify({ jsonrpc: "2.0", id: this.id, method, params }),
-      signal: AbortSignal.timeout(60_000),
-    });
-    const text = await resp.text();
+    let resp: Response;
+    try {
+      resp = await fetch(this.endpoint, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: this.id, method, params }),
+        signal: AbortSignal.timeout(60_000),
+      });
+    } catch (e: any) {
+      throw new Error(formatWindFetchError(e));
+    }
+    let text: string;
+    try {
+      text = await resp.text();
+    } catch (e: any) {
+      throw new Error(formatWindFetchError(e));
+    }
     if (resp.status === 401) {
       throw new WindAuthError();
     }

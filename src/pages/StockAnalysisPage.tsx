@@ -3,7 +3,7 @@ import { Alert, Button, Collapse, DatePicker, Select, Space, Tag, MessagePlugin,
 import { SearchIcon, DownloadIcon } from "tdesign-icons-react";
 import SnapshotDataView from "../components/SnapshotDataView";
 import { toSnapshotDate } from "../components/snapshot";
-import { fmtMoney, fmtPct, pnlClass } from "../utils";
+import { fmtMoney, fmtPct, pnlClass, shanghaiToday } from "../utils";
 import type {
   StockAnalysisHolding,
   StockAnalysisPayload,
@@ -13,11 +13,7 @@ import type {
 
 const SECONDARY = "var(--td-text-color-secondary)";
 
-function clientToday(): string {
-  const d = new Date();
-  const p = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
-}
+const clientToday = () => shanghaiToday();
 
 /** 行情缓存 → 横向 stat 卡片（价格精度与持仓表一致：低于 10 保留 4 位） */
 function QuoteCards({ q }: { q: StockAnalysisQuote }) {
@@ -57,7 +53,7 @@ function sectionHeader(section: StockAnalysisSection) {
         {section.has_data ? section.date : "无数据"}
       </Tag>
       {section.fallback && (
-        <span style={{ fontSize: 12, color: "#e37318" }}>所选日期无快照，展示库内最近一次快照</span>
+        <span style={{ fontSize: 12, color: "#e37318" }}>所选日期无快照，展示不晚于所选日期的最近一次快照</span>
       )}
     </span>
   );
@@ -111,7 +107,7 @@ function SectionGroup({ title, note, sections }: { title: string; note?: string;
 
 /** 个股分析：选择持仓股票与交易日期，点击「汇总数据」后从本地库汇总该股票在各数据表中的快照；
  * 「导出数据」把同一份数据写成 Markdown 文件（data/md/股票名称YYYYMMDD.MD）。
- * 第一步（行情缓存 / Wind 资金流向）按所选日期精确匹配，Wind 技术分析所选日期无快照时取库内最近一次，
+ * 第一步（行情缓存 / Wind 资金流向）按所选日期精确匹配，Wind 技术分析所选日期无快照时取不晚于所选日期的最近一次，
  * 第二步（其余研究类快照）各取库内最近日期；全程只读本地库，不发起实时抓取。 */
 export default function StockAnalysisPage() {
   const [holdings, setHoldings] = useState<StockAnalysisHolding[] | null>(null);

@@ -16,18 +16,21 @@ export default function HoldingsPage() {
   const [lastRefresh, setLastRefresh] = useState("");
   const mounted = useRef(true);
 
-  const refresh = useCallback(async (silent = false) => {
+  const refresh = useCallback(async (silent = false): Promise<string | null> => {
     if (!silent) setLoading(true);
     try {
       const r = await fetch("/api/holdings");
       const j = await r.json();
-      if (j.error) throw new Error(j.error);
+      if (!r.ok || j.error) throw new Error(j.error ?? `请求失败：${r.status}`);
       if (mounted.current) {
         setData(j);
         setLastRefresh(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
       }
+      return null;
     } catch (e: any) {
-      if (!silent) MessagePlugin.error(`行情刷新失败：${e.message}`);
+      const msg = e?.message ?? "请求失败";
+      if (!silent) MessagePlugin.error(`行情刷新失败：${msg}`);
+      return msg;
     } finally {
       if (!silent) setLoading(false);
     }
@@ -54,8 +57,9 @@ export default function HoldingsPage() {
       });
       const j = await r.json();
       if (!r.ok) throw new Error(j.error ?? "保存失败");
-      MessagePlugin.success("已保存");
-      await refresh(true);
+      const err = await refresh(true);
+      if (err) MessagePlugin.warning(`已保存，但刷新持仓列表失败：${err}`);
+      else MessagePlugin.success("已保存");
     },
     [refresh]
   );
@@ -80,7 +84,8 @@ export default function HoldingsPage() {
       const r = await fetch(`/api/holdings/${code}`, { method: "DELETE" });
       const j = await r.json();
       if (!r.ok) throw new Error(j.error ?? "删除失败");
-      await refresh(true);
+      const err = await refresh(true);
+      if (err) MessagePlugin.warning(`已删除，但刷新持仓列表失败：${err}`);
     },
     [refresh]
   );

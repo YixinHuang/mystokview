@@ -67,7 +67,8 @@ fi
 # 旧写法 $EXCLUDES 无引号展开时 rsync/tar 收到的是带引号的 '*.log'，永不匹配
 EXCLUDES=(--exclude=node_modules --exclude=dist --exclude=data --exclude='*.tar'
   --exclude=.env --exclude='*.log' --exclude=.git --exclude=release
-  --exclude=.DS_Store --exclude=.workbuddy --exclude=.codebuddy)
+  --exclude=.DS_Store --exclude=.workbuddy --exclude=.codebuddy
+  --exclude=wind-mcp-doc --exclude='coderevewreport*.md')
 log "复制应用到 $INSTALL_DIR"
 mkdir -p "$INSTALL_DIR"
 if command -v rsync >/dev/null 2>&1; then
@@ -132,6 +133,7 @@ Type=simple
 User=$APP_USER
 WorkingDirectory=$INSTALL_DIR
 Environment=PORT=$PORT
+Environment=TZ=Asia/Shanghai
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 EnvironmentFile=-$INSTALL_DIR/.env
 ExecStart=/usr/bin/env npm start
@@ -147,7 +149,7 @@ EOF
   ok "服务已启动，访问 http://<服务器IP>:$PORT"
 elif [ "$OS" = "Darwin" ]; then
   log "macOS 未注册系统服务，使用 nohup 后台启动"
-  ( cd "$INSTALL_DIR" && nohup npm start > "$INSTALL_DIR/mystokview.log" 2>&1 & )
+  ( cd "$INSTALL_DIR" && TZ=Asia/Shanghai nohup npm start > "$INSTALL_DIR/mystokview.log" 2>&1 & )
   ok "已在后台启动，访问 http://localhost:$PORT"
 else
   log "未知初始化系统，请手动运行: cd $INSTALL_DIR && npm start"

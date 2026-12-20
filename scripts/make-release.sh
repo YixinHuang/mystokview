@@ -23,7 +23,8 @@ mkdir -p "$STAGE"
 tar --exclude=node_modules --exclude=dist --exclude=data --exclude='*.tar' \
     --exclude=.env --exclude='*.log' --exclude=.git \
     --exclude=release --exclude='.DS_Store' \
-    --exclude=.workbuddy --exclude=.codebuddy --exclude=wind-mcp-doc \
+    --exclude=.workbuddy --exclude=.codebuddy \
+    --exclude=wind-mcp-doc --exclude='coderevewreport*.md' \
     -cf - . | tar -xf - -C "$STAGE"
 
 # 归档带顶层目录，与使用说明的 cd mystokview-<version> 一致

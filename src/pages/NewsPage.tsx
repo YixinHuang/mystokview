@@ -51,6 +51,7 @@ export default function NewsPage() {
   const dateRef = useRef<string | null>(null);
   const mounted = useRef(true);
   const seqRef = useRef(0);
+  const detailSeqRef = useRef(0);
 
   // force 为「刷新新闻」与授权完成后的实时抓取：未选历史日期时带 force=1；选了历史日期时仍只读该日快照（与原刷新按钮一致）。
   // 不带 force 的无参请求是页面加载 / 清除日期，由后端按交易日规则读库
@@ -92,11 +93,18 @@ export default function NewsPage() {
     [refresh]
   );
 
+  const closeDetail = useCallback(() => {
+    detailSeqRef.current += 1; // 关闭弹窗同时作废在途详情请求
+    setDetailVisible(false);
+    setDetailLoading(false);
+  }, []);
+
   const openDetail = useCallback(async (item: NewsItem) => {
     if (!item.id) {
       MessagePlugin.warning("该新闻缺少详情 ID，无法查看");
       return;
     }
+    const seq = ++detailSeqRef.current;
     setDetailVisible(true);
     setDetailLoading(true);
     setDetail(null);
@@ -104,12 +112,13 @@ export default function NewsPage() {
       const r = await fetch(`/api/news/detail?id=${encodeURIComponent(item.id)}`);
       const j = await r.json();
       if (!r.ok) throw new Error(j.error ?? "详情获取失败");
-      if (mounted.current) setDetail(j);
+      if (mounted.current && seq === detailSeqRef.current) setDetail(j);
     } catch (e: any) {
+      if (!mounted.current || seq !== detailSeqRef.current) return;
       MessagePlugin.error(`详情获取失败：${e.message}`);
       setDetailVisible(false);
     } finally {
-      if (mounted.current) setDetailLoading(false);
+      if (mounted.current && seq === detailSeqRef.current) setDetailLoading(false);
     }
   }, []);
 
@@ -160,11 +169,11 @@ export default function NewsPage() {
 
       <Dialog
         visible={detailVisible}
-        onClose={() => setDetailVisible(false)}
+        onClose={closeDetail}
         header={detail?.title ?? "新闻详情"}
         width="760px"
         top="6vh"
-        footer={<Button theme="primary" onClick={() => setDetailVisible(false)}>关闭</Button>}
+        footer={<Button theme="primary" onClick={closeDetail}>关闭</Button>}
       >
         {detailLoading ? (
           <div style={{ padding: "56px 0", textAlign: "center" }}>

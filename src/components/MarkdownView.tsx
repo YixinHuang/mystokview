@@ -37,6 +37,12 @@ const components: Components = {
     </td>
   ),
   a: ({ node, ...props }) => <a {...props} target="_blank" rel="noopener noreferrer" />,
+  // 禁用外链图片自动加载，防止 AI 回复或外部资讯里的 Markdown 图片语法成为提示注入外发通道
+  img: ({ alt }) => (
+    <span style={{ color: "var(--td-text-color-secondary)" }}>
+      {alt ? `[图片：${alt}]` : "[图片]"}
+    </span>
+  ),
 };
 
 /** Markdown 文本渲染（不解析内嵌 HTML，标签按字面显示），样式见 globals.css 的 .markdown-body */

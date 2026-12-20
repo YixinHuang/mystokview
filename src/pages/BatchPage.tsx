@@ -197,8 +197,36 @@ export default function BatchPage() {
 
   const running = status?.running ?? null;
   const busy = running !== null || starting !== null;
-  // 免费数据因 westock 未授权而失败时，给出与其它页面一致的授权引导
-  const authUrl = status?.jobs.free?.results.find((r) => r.authUrl)?.authUrl ?? null;
+  // 免费数据因 westock 未授权而失败时，给出与其它页面一致的授权引导；
+  // 同时复查 /api/auth/status，在其它页面或终端完成授权后自动撤下提示，避免残留旧任务里的 authUrl
+  const freeJob = status?.jobs.free ?? null;
+  const freeAuthUrl = freeJob?.results.find((r) => r.authUrl)?.authUrl ?? null;
+  const [westockAuthed, setWestockAuthed] = useState(false);
+
+  useEffect(() => {
+    if (!freeAuthUrl) {
+      setWestockAuthed(false);
+      return;
+    }
+    let alive = true;
+    const check = () => {
+      fetch("/api/auth/status")
+        .then((r) => r.json())
+        .then((j) => {
+          if (alive) setWestockAuthed(Boolean(j?.authed));
+        })
+        .catch(() => {});
+    };
+    check();
+    // 仅当横幅处于展示态时监听窗口聚焦：在新标签页或终端扫码授权后切回即可自动消除提示
+    window.addEventListener("focus", check);
+    return () => {
+      alive = false;
+      window.removeEventListener("focus", check);
+    };
+  }, [freeAuthUrl, freeJob?.startedAt]);
+
+  const authUrl = westockAuthed ? null : freeAuthUrl;
 
   return (
     <div style={{ maxWidth: 1400, margin: "0 auto" }}>
@@ -233,6 +261,7 @@ export default function BatchPage() {
           authUrl={authUrl}
           stale={false}
           onDone={() => {
+            setWestockAuthed(true);
             if (!busy) start("free");
           }}
           title="免费数据需要授权"

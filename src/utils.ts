@@ -52,3 +52,10 @@ export function fmtShares(v: number | null | undefined): string {
   if (Math.abs(v) >= 1e4) return `${(v / 1e4).toFixed(2)} 万股`;
   return `${v} 股`;
 }
+
+/** A 股业务默认「今天」（北京时间 UTC+8 的 YYYY-MM-DD），避免非东八区浏览器与后端日期错位 */
+export function shanghaiToday(d = new Date()): string {
+  const utc8 = new Date(d.getTime() + 8 * 3600_000);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${utc8.getUTCFullYear()}-${p(utc8.getUTCMonth() + 1)}-${p(utc8.getUTCDate())}`;
+}

@@ -157,7 +157,7 @@ npx codebuddy login     # 浏览器登录（推荐）
 
 「个股分析」位于「持仓管家」与「智能分析」之间，用于把一只持仓的各类数据汇总到一页查看。页面顶部选择持仓股票（下拉）与交易日期（日历，默认今天、未来日期不可选），点击「汇总数据」后由后端 `GET /api/stock-analysis?code=&date=` 只读本地库完成汇总（不调用 westock / 万得 MCP，也不写库）：
 
-- **按所选日期精确匹配**：`quote_cache`、`wind_technical_snapshots`、`wind_moneyflow_snapshots`；
+- **按所选日期精确匹配**：`quote_cache`、`wind_moneyflow_snapshots`（其中 `wind_technical_snapshots` 在所选日期无快照——如周末或当天尚未刷新——时回退到**不晚于所选日期的最近一次**快照并标注回退日期；所选日期及之前均无快照时返回无数据）；
 - **按库内最近日期**：`wind_valuation` / `wind_consensus` / `wind_risk` / `wind_profile` / `wind_events` / `wind_updates` / `wind_news` / `news` / `block_margin` / `fund_flow` / `reports` 各快照表，每张表取该股票在库中最近一次快照，分区上标注实际快照日期。
 
 每个分区标注数据表名与实际快照日期；无数据时会说明原因（如该日无快照）。注意两点：各快照表按「抓取当日」存储，只有当天用过对应功能页才有当天的数据；`quote_cache` 每只股票只保留最新一条行情（无按日历史），所选日期与它的抓取日期或行情日期任一相同即命中，否则该分区会提示无缓存。页面全程只读，需要最新数据请到对应功能页刷新。
@@ -201,6 +201,7 @@ mystokview/
 │   └── make-release.sh      打包发行版安装包（release/mystokview-<version>.tar.gz）
 ├── server/
 │   ├── index.ts             Express 全部 REST 路由 + 盈亏/权重计算 + SSE 对话端点
+│   ├── tz.ts                固定进程与业务日期时区为北京时间（Asia/Shanghai）
 │   ├── db.ts                双库建表（portfolio.db / winddata.db）、种子数据、持仓/行情/对话/快照/交易日仓库
 │   ├── market.ts            调用 westock CLI，解析行情与研究数据，未授权回退缓存
 │   ├── windMcp.ts           万得 MCP 客户端、Key 池自动切换与研究数据抓取
@@ -240,13 +241,13 @@ mystokview/
 │   │   ├── AuthBanner.tsx           westock 授权提示横幅
 │   │   ├── MarginSection.tsx        融资融券数据行（资金流向 / 大宗交易共用）
 │   │   ├── JsonView.tsx             异构 JSON 递归渲染器
-│   │   ├── MarkdownView.tsx         Markdown 渲染器（智能分析 / Wind 公司动态共用）
+│   │   ├── MarkdownView.tsx         Markdown 渲染器（持仓管家 / 智能分析 / Wind 公司动态共用，禁用外链图片）
 │   │   ├── SnapshotDataView.tsx     个股分析快照通用渲染器
 │   │   ├── WindToolPage.tsx         Wind 通用工具页骨架（估值 / 动态 / 技术 / 画像共用）
 │   │   └── snapshot.tsx             历史快照日期选择器、抽稀标签与刷新状态行
 │   └── types.ts / utils.ts / App.tsx / main.tsx / globals.css
 ├── docs/
-│   ├── AILogic.md           AI 持仓管家实现说明
+│   ├── AILogic.md           AI 持仓管家与智能分析实现说明
 │   └── wind-mcp-api.md      万得 MCP 通道接口文档
 ├── install.sh               发行版一键安装脚本（Linux systemd / macOS）
 ├── wind_news_agent.py       万得 MCP Python 参考脚本

@@ -188,19 +188,18 @@
 
 ## 七、修复优先级建议
 
-> **截至当前进度**：**全部 6 条 P2（P2-1 ~ P2-6）已清零**，P3 已修复 **P3-7、P3-9、P3-14、P3-15、P3-22、P3-24、P3-28、P3-29、P3-30**（另已补充 `WIND_API_QPS` 限流参数与 Wind 一致预期跳过非股票）。当前剩余 **22 条 P3**（其中 P3-23 维持现状），建议按模块分 6 批处理：
+> **截至当前进度**：**全部 6 条 P2（P2-1 ~ P2-6）已清零**，全部 6 批 P3（共 31 条，含 P3-21 核实为误报、P3-23 维持现状）均已收尾完成（另已补充 `WIND_API_QPS` 限流参数与 Wind 一致预期跳过非股票）：
 
-1. **第 1 批 · 后端健壮性与容错小修（6 条：P3-1、P3-2、P3-6、P3-8、P3-10、P3-11）**
-   - 涉及 `server/index.ts`、`server/windMcp.ts`，均为局部确定性修复：复用 `nonEmpty` 修正个股分析 `has_data` 统计；包装 MCP 连接/超时错误为中文提示；Wind 读库分支顶层透出欠费提示；`open_date` 去空格后入库；在 SPA 兜底前对未知 `/api/*` 返回 JSON 404；统一 `/api/analyze` POST 的 `sessionId` 默认值为 `analyzer`。
-2. **第 2 批 · 行情与 AI 外部边界补强（3 条：P3-5、P3-12、P3-13）**
-   - 涉及 `server/market.ts`、`server/agent.ts`、`server/db.ts` / `server/tradeDay.ts`：`searchCode` 识别未授权、`fetchNews` 检测限频；持仓管家 CLI 文本块认证报错补中文引导；交易日表超出 2027 年末退化推断时在启动日志提醒。适合用假 westock / 假 CLI 一次回归。
-3. **第 3 批 · 前端交互体验与展示安全（6 条：P3-16、P3-17、P3-18、P3-19、P3-20、P3-21）**
-   - 纯 `src/` 改动：`MarkdownView` 禁用或限制外链 `img` 防提示注入外发；`BatchPage` 授权提示支持授权后清除或重查；`ChatPage` 改用 `MarkdownView` 渲染表格；`NewsPage`/`ReportsPage` 详情弹窗加请求序号守卫；`AddHoldingDialog`/`HoldingsPage` 避免选中候选后重复搜索并补充保存后刷新失败提示；按需确认 `OverviewCards` 的 `md={3}` 是否调整为 `md={6}`。
+1. **~~第 2 批 · 行情与 AI 外部边界补强（3 条：P3-5、P3-12、P3-13）~~（✅ 已完成）**
+   - 已修复：`server/market.ts`（`searchCode` 未授权抛 `WestockAuthError`、`/api/search` 与 `POST /api/holdings` 返回 401 + `authRequired/authUrl`、前端弹窗提示；`fetchNews` 批量与单只兜底检测限频并透出顶层提示）、`server/agent.ts`（CLI 文本块认证报错被过滤且无其它正文输出时补中文登录引导，同时消除 `done` 双发）、`server/tradeDay.ts` + `server/index.ts`（启动与运行期超出 `trandate` 覆盖区间退化推断时输出日志提醒）。
+2. **~~第 3 批 · 前端交互体验与展示安全（6 条：P3-16 ~ P3-21）~~（✅ 已完成）**
+   - 已修复：`MarkdownView` 禁用外链 `img` 加载并改为纯文本占位（P3-16）；`BatchPage` 免费数据授权横幅随 `/api/auth/status` 及窗口聚焦自动复查消除（P3-17）；`ChatPage` 改用 `MarkdownView` 渲染回复、放宽容器至 1000px 并与后端 `/api/chat` 统一按 `\n\n` 分隔块级段落（P3-18）；`NewsPage`/`ReportsPage` 详情弹窗增加 `detailSeqRef` 请求序号守卫并在关闭时作废在途请求（P3-19）；`AddHoldingDialog` 选中候选后跳过重复防抖搜索，`HoldingsPage` 保存/删除后刷新失败弹出警告提示（P3-20）。
+   - **P3-21 核实为误报（维持原样）**：经查 `tdesign-react` 栅格样式（`es/grid/style/index.css`），TDesign 为 **12 列制**，`.t-col-md-3` 实际宽度就是 `25%`，4 张概览卡片 `md={3}` 正好 4×25%=100% 占满一整行（`xs={12}` 一行 1 张、`sm={6}` 一行 2 张、`md={3}` 一行 4 张）；若改成 `md={6}` 反而会拆成两行。
    - 注：**P3-23**（`NewsPage` 正文 `dangerouslySetInnerHTML`）已有后端白名单消毒，维持现状即可，不单独排期。
-4. **第 4 批 · 脚本、打包与工程配置（3 条：P3-25、P3-26、P3-27）**
-   - 涉及 `install.sh`、`scripts/make-release.sh`、`scripts/docker-test.sh`、`package.json`、`scripts/check-prereqs.sh`：打包/安装排除 `wind-mcp-doc` 与审查报告；`docker-test.sh` 等待 systemd 超时后非零退出；更新 `package.json` 描述与预检脚本的 LLM / Wind 配置提示。
-5. **第 5 批 · 需先确认口径的语义与部署项（2 条：P3-3、P3-4）**
-   - **P3-3**：个股分析选历史日期时，Wind 技术分析是否改为「不晚于所选日期的最近一次」快照（或维持现状并同步提示词）；
-   - **P3-4**：固定 `Asia/Shanghai` 时区并在 `install.sh` 的 systemd 单元补 `Environment=TZ=Asia/Shanghai`（仅跑本机东八区可后置，若计划部署到容器或 UTC 云主机建议提前）。
-6. **第 6 批 · 文档收尾（1 条：P3-31）**
-   - 待前述后端与 AI 改动落地后，统一更新 `docs/AILogic.md` 的代码行号引用并补充「智能分析」引擎架构说明，避免中途反复对齐行号。
+3. **~~第 4 批 · 脚本、打包与工程配置（3 条：P3-25、P3-26、P3-27）~~（✅ 已完成）**
+   - 已修复：`install.sh` 与 `scripts/make-release.sh` 统一排除 `wind-mcp-doc` 与 `coderevewreport*.md`（P3-25）；`scripts/docker-test.sh` 等待 systemd 就绪超时后输出报错、清理容器并以退出码 1 终止（P3-26）；更新 `package.json` 描述为 MyStokView（我的股票）与双 AI 助手，并在 `scripts/check-prereqs.sh` 补齐 `PORT` / `CODEBUDDY_API_KEY` / `LLM_*` / `WIND_*` 配置指引（P3-27）。
+4. **~~第 5 批 · 需先确认口径的语义与部署项（2 条：P3-3、P3-4）~~（✅ 已完成）**
+   - **P3-3 已修复**：`server/db.ts` 新增 `getLatestByCodeOnOrBefore(code, date)`，`server/index.ts` 个股分析 `windTechnicalSection` 改为所选日期无快照时回退到「不晚于所选日期的最近一次」快照（所选日期及之前均无快照时返回无数据），并同步 `server/myagent.ts` 提示词、`src/pages/StockAnalysisPage.tsx` 提示文案与 `AGENTS.md` / `README.md`。
+   - **P3-4 已修复**：新增 `server/tz.ts` 在服务端入口最先固定 `process.env.TZ = "Asia/Shanghai"` 并提供不依赖宿主时区的 `shanghaiDate()`（前端 `src/utils.ts` 同步增加 `shanghaiToday()`），覆盖 `db.ts`、`index.ts`、`myagent.ts`、`market.ts` 与 SQLite `localtime`；`install.sh` 的 systemd 单元补 `Environment=TZ=Asia/Shanghai`，macOS `nohup` 启动同步加 `TZ=Asia/Shanghai`。
+5. **~~第 6 批 · 文档收尾（1 条：P3-31）~~（✅ 已完成）**
+   - 已完成：`docs/AILogic.md` 全面对齐最新代码行号引用与行为变更（含 Markdown 渲染、认证报错中文引导、消除 `done` 双发、北京时间固定等），并补充「智能分析」引擎（`server/myagent.ts`、`AnalyzerPage.tsx`、`/api/analyze`、`MarkdownView.tsx`）的完整架构、白名单拦截、逐表压缩、150K 上下文预算与断连取消说明；`README.md` 同步更新目录说明。

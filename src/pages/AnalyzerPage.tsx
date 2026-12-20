@@ -3,6 +3,7 @@ import { Button, Card, Input, Tag, MessagePlugin, Space } from "tdesign-react";
 import { RefreshIcon, SendIcon } from "tdesign-icons-react";
 import { SnapshotDatePicker, SnapshotDateTags } from "../components/snapshot";
 import MarkdownView from "../components/MarkdownView";
+import { shanghaiToday } from "../utils";
 import type { AnalyzerHistoryPayload, ChatMessage } from "../types";
 
 const SESSION_ID = "analyzer";
@@ -14,11 +15,7 @@ const SUGGESTIONS = [
   "结合资金流向和技术面，看看哪些持仓最近走强",
 ];
 
-function clientToday(): string {
-  const d = new Date();
-  const p = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
-}
+const clientToday = () => shanghaiToday();
 
 export default function AnalyzerPage() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);

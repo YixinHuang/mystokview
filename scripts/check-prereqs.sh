@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # MyStokView 运行前环境预检
-# 检测 Node 版本、npm 依赖、westock 命令行工具的安装与授权状态、.env 配置。
+# 检测 Node 版本、npm 依赖、westock 命令行工具的安装与授权状态、.env 配置（含 AI 与 Wind 提示）。
 # 用法: bash scripts/check-prereqs.sh   或   npm run setup
 
 cd "$(dirname "$0")/.." || exit 1   # 相对路径假设：从任意目录运行都以项目根为基准
@@ -79,8 +79,9 @@ fi
 # 4) .env（可选）
 if [ -f ".env" ]; then
   ok ".env 已存在"
+  info "可选配置项参考 .env.example：智能分析（LLM_API_URL / LLM_API_KEY / LLM_MODEL_ID）、Wind 研究数据（WIND_API_KEY_LIST 或 WIND_API_KEY / ~/.wind-aifinmarket/config，及 WIND_API_QPS）。"
 else
-  info "未检测到 .env（可选）：可复制 .env.example 后配置 PORT / CODEBUDDY_API_KEY。"
+  info "未检测到 .env（可选）：可复制 .env.example 后按需配置 PORT、CODEBUDDY_API_KEY（持仓管家）、LLM_API_URL / LLM_API_KEY / LLM_MODEL_ID（智能分析）、WIND_API_KEY_LIST / WIND_API_KEY / WIND_API_QPS（Wind 研究数据）。"
 fi
 
 echo "=========================================="

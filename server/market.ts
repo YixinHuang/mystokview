@@ -1,5 +1,7 @@
+import "./tz.js";
 import { execFile, execFileSync } from "child_process";
 import { quoteCacheRepo } from "./db.js";
+import { shanghaiDate } from "./tz.js";
 import { RateLimiter } from "./rateLimit.js";
 import type { TradeCalendarDay } from "./tradeDay.js";
 
@@ -33,6 +35,16 @@ export interface KlineResult {
 }
 
 const AUTH_RE = /AUTH_REQUIRED:(\S+)/;
+const RATE_LIMIT_RE = /服务限频|请求过于频繁|RATE_LIMITED/i;
+
+/** westock 未授权错误：用于 searchCode 等需要把「未授权」与「无匹配结果」区分开的场景 */
+export class WestockAuthError extends Error {
+  constructor(public readonly authUrl: string | null) {
+    super("westock 尚未授权，请先在页面顶部授权提示或终端运行 `westock version` 完成扫码登录");
+    this.name = "WestockAuthError";
+  }
+}
+
 const round = (n: number, digits = 4) => {
   const p = 10 ** digits;
   return Math.round(n * p) / p;
@@ -292,16 +304,16 @@ function toNewsItem(row: Record<string, string>): NewsItem | null {
   };
 }
 
-/** 查询单只标的的最新一条新闻（--type 2 仅新闻），失败或无结果返回 null */
-async function fetchNewsOne(code: string, limit = 1): Promise<NewsItem | null> {
+/** 查询单只标的的最新一条新闻（--type 2 仅新闻），失败或无结果返回 null；同时上报是否命中限频 */
+async function fetchNewsOne(code: string, limit = 1): Promise<{ item: NewsItem | null; rateLimited: boolean }> {
   try {
     const out = await runWestock(["news", "list", code, "--limit", String(limit), "--type", "2"], 15000);
-    if (AUTH_RE.test(out)) return null;
+    if (AUTH_RE.test(out)) return { item: null, rateLimited: false };
+    if (RATE_LIMIT_RE.test(out)) return { item: null, rateLimited: true };
     const rows = parseMarkdownTable(out);
-    if (rows.length === 0) return null;
-    return toNewsItem(rows[0]);
+    return { item: rows.length > 0 ? toNewsItem(rows[0]) : null, rateLimited: false };
   } catch {
-    return null;
+    return { item: null, rateLimited: false };
   }
 }
 
@@ -367,6 +379,7 @@ export async function fetchNews(codes: string[]): Promise<NewsResult> {
   }
 
   // 1) 一次批量查询
+  let rateLimited = false;
   try {
     const out = await runWestock(
       ["news", "list", unique.join(","), "--limit", "1", "--type", "2"],
@@ -374,6 +387,7 @@ export async function fetchNews(codes: string[]): Promise<NewsResult> {
     );
     const authMatch = out.match(AUTH_RE);
     if (authMatch) return { news: result, authRequired: true, authUrl: authMatch[1], error: null };
+    if (RATE_LIMIT_RE.test(out)) rateLimited = true;
     const sections = parseMarkedSections(out);
     if (sections.size > 0) {
       for (const [code, rows] of sections) {
@@ -394,9 +408,17 @@ export async function fetchNews(codes: string[]): Promise<NewsResult> {
   for (let i = 0; i < missing.length; i += CONCURRENCY) {
     const batch = missing.slice(i, i + CONCURRENCY);
     const got = await Promise.all(batch.map((c) => fetchNewsOne(c)));
-    batch.forEach((c, idx) => result.set(c, got[idx]));
+    batch.forEach((c, idx) => {
+      if (got[idx].rateLimited) rateLimited = true;
+      result.set(c, got[idx].item);
+    });
   }
-  return { news: result, authRequired: false, authUrl: null, error: null };
+  return {
+    news: result,
+    authRequired: false,
+    authUrl: null,
+    error: rateLimited ? "westock 接口限频，部分新闻可能缺失，请稍后刷新重试" : null,
+  };
 }
 
 /** westock report list 的单条研报 */
@@ -461,7 +483,7 @@ export async function fetchReports(codes: string[], limit = 3): Promise<ReportsR
     const out = await runWestock(["report", "list", unique.join(","), "--limit", String(limit)], 25000);
     const authMatch = out.match(AUTH_RE);
     if (authMatch) return { reports: result, authRequired: true, authUrl: authMatch[1], error: null };
-    if (out.includes("服务限频")) rateLimited = true;
+    if (RATE_LIMIT_RE.test(out)) rateLimited = true;
     for (const [code, rows] of parseMarkedSections(out)) {
       result.set(
         code,
@@ -999,7 +1021,7 @@ export async function fetchConsensus(codes: string[]): Promise<ConsensusResult> 
     const out = await runWestock(["consensus", unique.join(",")], 25000);
     const authMatch = out.match(AUTH_RE);
     if (authMatch) return { entries, authRequired: true, authUrl: authMatch[1], error: null };
-    if (out.includes("服务限频")) rateLimited = true;
+    if (RATE_LIMIT_RE.test(out)) rateLimited = true;
     for (const [code, text] of parseCodeSections(out)) {
       const c = parseConsensusSection(text);
       if (c) consensusMap.set(code, c);
@@ -1565,10 +1587,8 @@ export async function fetchBlockMargin(codes: string[]): Promise<BlockMarginResu
     return { entries, authRequired: false, authUrl: null, error: null };
   }
 
-  const fmtDate = (d: Date) =>
-    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-  const endDate = fmtDate(new Date());
-  const startDate = fmtDate(new Date(Date.now() - 7 * 24 * 3600 * 1000));
+  const endDate = shanghaiDate();
+  const startDate = shanghaiDate(new Date(Date.now() - 7 * 24 * 3600 * 1000));
 
   let authUrl: string | null = null;
   let rateLimited = false;
@@ -1624,10 +1644,12 @@ function marketOf(code: string): string {
   return "其他";
 }
 
-/** 按名称搜索证券代码（用于新增持仓时自动填入代码） */
+/** 按名称搜索证券代码（用于新增持仓时自动填入代码）；未授权时抛 WestockAuthError 以区别于「无匹配结果」 */
 export async function searchCode(keyword: string): Promise<Array<{ code: string; name: string; market: string }>> {
   // 同时搜股票和 ETF，一次调用按类型分组
   const out = await runWestock(["search", keyword, "--type", "stock,etf"], 15000);
+  const authMatch = out.match(AUTH_RE);
+  if (authMatch) throw new WestockAuthError(authMatch[1]);
   const rows = parseMarkdownTable(out);
   return rows
     .map((r) => ({

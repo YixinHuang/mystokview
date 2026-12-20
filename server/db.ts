@@ -1,7 +1,9 @@
+import "./tz.js";
 import Database from "better-sqlite3";
 import path from "path";
 import fs from "fs";
 import { fileURLToPath } from "url";
+import { shanghaiDate } from "./tz.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -337,9 +339,7 @@ try {
 db.exec("UPDATE chat_messages SET chatdate = substr(created_at, 1, 10) WHERE chatdate IS NULL");
 
 export function localDate(): string {
-  const d = new Date();
-  const p = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  return shanghaiDate();
 }
 
 type ChatRow = { role: string; content: string; tools: string | null; chatdate: string | null };
@@ -466,6 +466,13 @@ function makeSnapshotRepo(
       const row = conn
         .prepare(`SELECT date, payload FROM ${table} WHERE code = ? ORDER BY date DESC LIMIT 1`)
         .get(code) as SnapshotRow | undefined;
+      return parseRow(row);
+    },
+    /** 取某代码不晚于指定日期的最近一次快照 { date, payload }，无则 null */
+    getLatestByCodeOnOrBefore(code: string, date: string) {
+      const row = conn
+        .prepare(`SELECT date, payload FROM ${table} WHERE code = ? AND date <= ? ORDER BY date DESC LIMIT 1`)
+        .get(code, date) as SnapshotRow | undefined;
       return parseRow(row);
     },
     /** 已有快照的日期列表（降序） */
