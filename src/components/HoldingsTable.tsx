@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { Table, Progress, Tag, Button, Input, Space, Popconfirm, MessagePlugin } from "tdesign-react";
 import { DeleteIcon } from "tdesign-icons-react";
 import type { Holding, Summary } from "../types";
-import { fmtMoney, fmtPct, fmtSigned, pnlClass } from "../utils";
+import { fmtMoney, fmtPct, fmtSigned, pnlClass, weightClass } from "../utils";
 
 interface Props {
   holdings: Holding[];
@@ -139,17 +139,23 @@ export default function HoldingsTable({ holdings, summary, onPatch, onRemove }: 
       colKey: "weight",
       title: "权重",
       width: 150,
-      cell: ({ row }: { row: Holding }) =>
-        row.weight !== null ? (
+      cell: ({ row }: { row: Holding }) => {
+        if (row.weight === null) return "--";
+        // 进度条与数字同色：≤10% 绿、10%~20% 黄、≥20% 红
+        const tone = weightClass(row.weight);
+        return (
           <Progress
             percentage={row.weight}
             strokeWidth={8}
-            color={{ from: "#84CAF6", to: "#0594FA" }}
-            label={<span style={{ fontSize: 12 }}>{row.weight.toFixed(1)}%</span>}
+            color={`var(--${tone})`}
+            label={
+              <span className={tone} style={{ fontSize: 12 }}>
+                {row.weight.toFixed(1)}%
+              </span>
+            }
           />
-        ) : (
-          "--"
-        ),
+        );
+      },
     },
     {
       colKey: "cost",
@@ -185,20 +191,6 @@ export default function HoldingsTable({ holdings, summary, onPatch, onRemove }: 
       width: 100,
       cell: ({ row }: { row: Holding }) => (
         <span className={pnlClass(row.float_pnl)}>{fmtPct(row.float_pnl_pct)}</span>
-      ),
-    },
-    {
-      colKey: "realized_pnl",
-      title: "已实现盈亏",
-      width: 140,
-      cell: ({ row }: { row: Holding }) => (
-        <span className={pnlClass(row.realized_pnl)}>
-          <EditableNumber
-            value={row.realized_pnl}
-            display={fmtSigned(row.realized_pnl)}
-            onSave={async (v) => onPatch(row.code, { realized_pnl: v })}
-          />
-        </span>
       ),
     },
     {

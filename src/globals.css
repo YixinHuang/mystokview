@@ -21,6 +21,23 @@ body {
   color: var(--td-text-color-secondary);
 }
 
+/* 权重分档配色（持仓明细表权重列，class 由 utils.ts 的 weightClass 给出）：≤10% 绿、10%~20% 黄、≥20% 红。
+   --weight-* 同时用作进度条颜色，数字显示在条右侧、与条同色；这里的红绿是集中度语义，与上面的涨红跌绿无关 */
+:root {
+  --weight-low: #00a870;
+  --weight-mid: #e6a700;
+  --weight-high: #e34d59;
+}
+.weight-low {
+  color: var(--weight-low);
+}
+.weight-mid {
+  color: var(--weight-mid);
+}
+.weight-high {
+  color: var(--weight-high);
+}
+
 .chat-bubble-user {
   background: var(--td-brand-color-light);
   border-radius: 8px;

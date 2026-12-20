@@ -22,6 +22,15 @@ export function pnlClass(n: number | null | undefined): string {
   return n > 0 ? "up" : "down";
 }
 
+/** 权重分档的 className（持仓明细表权重列，进度条颜色取同名 CSS 变量 --weight-*）：
+ *  ≤10% 绿、10%~20% 黄、≥20% 红。按展示的一位小数比较，避免显示 10.0% 却因 10.04 判为黄色 */
+export function weightClass(n: number): string {
+  const shown = Number(n.toFixed(1));
+  if (shown <= 10) return "weight-low";
+  if (shown < 20) return "weight-mid";
+  return "weight-high";
+}
+
 /** 金额（元）→ 亿，带符号，保留两位小数 */
 export function fmtYi(v: number | null | undefined): string {
   if (v === null || v === undefined || Number.isNaN(v)) return "--";
