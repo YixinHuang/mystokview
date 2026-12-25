@@ -182,6 +182,7 @@ const WIND_SNAPSHOT_PATHS = new Set([
   "/api/wind-technical",
   "/api/wind-profile",
 ]);
+// westock 研究快照接口：禁止携带 force / code 实时抓取（只读本地快照，避免触发 westock 限频）
 const WESTOCK_SNAPSHOT_PATHS = new Set([
   "/api/news",
   "/api/technical",
@@ -322,8 +323,13 @@ export function validateApiEndpoint(method: string, pathname: string, query: URL
       if (hasParam("code")) {
         return `不允许对 ${pathname} 使用 code 参数单独实时刷新（会消耗万得积分）；请改用 /api/stock-analysis 查询该股票本地快照`;
       }
-    } else if (WESTOCK_SNAPSHOT_PATHS.has(pathname) && hasParam("force")) {
-      return `不允许对 ${pathname} 使用 force 参数强制刷新；请去掉 force 按默认规则读取，或传入 date=YYYY-MM-DD 回看历史快照`;
+    } else if (WESTOCK_SNAPSHOT_PATHS.has(pathname)) {
+      if (hasParam("force")) {
+        return `不允许对 ${pathname} 使用 force 参数强制刷新；请去掉 force 按默认规则读取，或传入 date=YYYY-MM-DD 回看历史快照`;
+      }
+      if (hasParam("code")) {
+        return `不允许对 ${pathname} 使用 code 参数单独实时刷新；请去掉 code 按默认规则读取，或改用 /api/stock-analysis 查询该股票本地快照`;
+      }
     }
     return null;
   }

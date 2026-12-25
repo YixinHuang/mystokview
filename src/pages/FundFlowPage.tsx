@@ -95,7 +95,15 @@ function SouthHoldingSection({ s }: { s: SouthHoldingData }) {
   );
 }
 
-function FlowRow({ entry }: { entry: FundFlowEntry }) {
+function FlowRow({
+  entry,
+  singleLoading,
+  onRefreshOne,
+}: {
+  entry: FundFlowEntry;
+  singleLoading: boolean;
+  onRefreshOne: (code: string) => void;
+}) {
   const rating = entry.summary ? ratingMeta(entry.summary.rating) : null;
   const f: FundFlowData | null = entry.flow;
   return (
@@ -109,10 +117,19 @@ function FlowRow({ entry }: { entry: FundFlowEntry }) {
           </span>
         )}
         {rating && (
-          <span className={rating.cls} style={{ marginLeft: "auto", fontWeight: 600 }}>
+          <span className={rating.cls} style={{ fontWeight: 600 }}>
             {rating.text}
           </span>
         )}
+        <Button
+          size="small"
+          variant="outline"
+          loading={singleLoading}
+          onClick={() => onRefreshOne(entry.code)}
+          style={{ marginLeft: "auto" }}
+        >
+          单独刷新
+        </Button>
       </div>
       {f || entry.margin || entry.north || entry.short || entry.south ? (
         <div>
@@ -156,12 +173,14 @@ function FlowRow({ entry }: { entry: FundFlowEntry }) {
 /** 资金流向：每只持仓展示个股资金流向（westock fund flow）+ 融资融券（A 股）+ 北向持仓（A 股）
  * + 卖空与南下持仓（港股）。
  * 页面加载按交易日规则决定读库还是联机（见 /api/fund-flow）：非交易日、或交易日且库里有当日快照时直接展示库内数据；
- * 「刷新资金」按钮始终实时抓取并按抓取当日持久化到 SQLite；选了历史日期则读该日快照。 */
+ * 「刷新资金」按钮始终实时抓取并按抓取当日持久化到 SQLite；选了历史日期则读该日快照；
+ * 每只股票的「单独刷新」只实时抓取这一只并合并落库。 */
 export default function FundFlowPage() {
   const [data, setData] = useState<FundFlowPayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [lastRefresh, setLastRefresh] = useState("");
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
+  const [singleLoading, setSingleLoading] = useState<string | null>(null);
   const dateRef = useRef<string | null>(null);
   const mounted = useRef(true);
   const seqRef = useRef(0);
@@ -170,6 +189,7 @@ export default function FundFlowPage() {
   // 不带 force 的无参请求是页面加载 / 清除日期，由后端按交易日规则读库
   const refresh = useCallback(async (force = false) => {
     const seq = ++seqRef.current;
+    setSingleLoading(null); // 单独刷新在途时接管：其响应将被 seq 守卫忽略
     const d = dateRef.current;
     setLoading(true);
     try {
@@ -188,6 +208,46 @@ export default function FundFlowPage() {
       MessagePlugin.error(`资金流向刷新失败：${e.message}`);
     } finally {
       if (mounted.current && seq === seqRef.current) setLoading(false);
+    }
+  }, []);
+
+  /** 单独刷新一只股票：实时抓取并合并落库（当日记录优先、其余持仓从最近日期记录补底） */
+  const refreshOne = useCallback(async (code: string) => {
+    const seq = ++seqRef.current;
+    setLoading(false); // 全量刷新在途时接管：其响应将被 seq 守卫忽略
+    setSingleLoading(code);
+    try {
+      const r = await fetch(`/api/fund-flow?code=${encodeURIComponent(code)}`);
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error ?? "请求失败");
+      // 未授权响应不含列表数据：保留当前视图与日期选择，只亮出授权引导
+      if (j.authRequired) {
+        if (mounted.current && seq === seqRef.current) {
+          setData((prev) => (prev ? { ...prev, authRequired: true, authUrl: j.authUrl } : prev));
+        }
+        MessagePlugin.warning("westock 未授权，无法单独刷新，请先完成授权");
+        return;
+      }
+      if (j.refreshed?.noData) {
+        MessagePlugin.warning(j.error ? `未查询到该股票的当日数据：${j.error}` : "未查询到该股票的当日数据");
+      } else if (j.error) {
+        MessagePlugin.warning(`已单独刷新该股票资金数据，但部分内容抓取失败：${j.error}`);
+      } else {
+        MessagePlugin.success("已单独刷新该股票资金数据");
+      }
+      if (mounted.current && seq === seqRef.current) {
+        setData(j);
+        // 单独刷新写入的是当日数据（noData 时响应即最近日期快照视图）→ 清除历史选择
+        dateRef.current = null;
+        setSelectedDate(null);
+        if (!j.refreshed?.noData) setLastRefresh(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
+      }
+    } catch (e: any) {
+      if (seq === seqRef.current) {
+        MessagePlugin.error(`单独刷新失败：${e.message}`);
+      }
+    } finally {
+      if (mounted.current && seq === seqRef.current) setSingleLoading(null);
     }
   }, []);
 
@@ -256,7 +316,14 @@ export default function FundFlowPage() {
               暂无持仓，请先在「我的持仓」页新增。
             </div>
           ) : (
-            data.items.map((e) => <FlowRow key={e.code} entry={e} />)
+            data.items.map((e) => (
+              <FlowRow
+                key={e.code}
+                entry={e}
+                singleLoading={singleLoading === e.code}
+                onRefreshOne={refreshOne}
+              />
+            ))
           )}
         </Card>
       )}

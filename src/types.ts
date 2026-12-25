@@ -362,6 +362,7 @@ export interface WindMoneyFlowPayload extends SnapshotLoadFlags {
   snapshotDate: string | null;
   availableDates: string[];
   configMissing: boolean;
+  refreshed?: { code: string; noData: boolean } | null; // 仅「单独刷新」（?code=）响应携带
   error: string | null;
 }
 
@@ -424,6 +425,7 @@ export interface FundFlowPayload extends SnapshotLoadFlags {
   availableDates: string[];
   authRequired: boolean;
   authUrl: string | null;
+  refreshed?: { code: string; noData: boolean } | null; // 仅「单独刷新」（?code=）响应携带
   error: string | null;
 }
 

@@ -581,7 +581,7 @@ app.get("/api/reports/detail", async (req, res) => {
 // 资金流向：每只持仓的资金流向（fund flow）+ 融资融券（fund margin，A 股）+ 北向持仓（fund north-holding，A 股）
 // + 卖空（fund short，港股）+ 南下持仓（fund south-holding，港股）。
 // ?date= 读该日历史快照（不查 westock）；不带参数时按交易日规则读库或联机（见 snapshotLoadPlan）；
-// ?force=1（页面「刷新资金」）强制实时抓取并按抓取当日持久化
+// ?force=1（页面「刷新资金」）强制实时抓取并按抓取当日持久化；?code= 仅实时抓取这一只（页面「单独刷新」）
 const fundFlowRoute = getRoute("/api/fund-flow", async (req, res) => {
   try {
     const rows = holdingRepo.list();
@@ -621,6 +621,53 @@ const fundFlowRoute = getRoute("/api/fund-flow", async (req, res) => {
       };
     };
     if (SNAP_DATE_RE.test(queryDate)) return res.json(fromSnapshot(queryDate));
+
+    // —— 单独刷新（?code=）：仅实时抓取一只股票（资金流向 + 融资融券 + 北向/卖空/南下持仓），当日记录优先、其余持仓从最近日期记录补底合并落库 ——
+    const singleCode = String(req.query.code ?? "").trim();
+    if (singleCode) {
+      const target = rows.find((r) => r.code === singleCode);
+      if (!target) return res.status(404).json({ error: "持仓中不存在该证券" });
+      const today = todayStr();
+      const { entries, authRequired, authUrl, error } = await fetchFundFlow([target.code]);
+      // 未授权：不落库也不带列表数据，前端保留当前视图并亮出授权引导
+      if (authRequired) {
+        return res.json({
+          items: [],
+          summary: countByFlow([]),
+          date: null,
+          fromDb: false,
+          availableDates: fundFlowSnapshotRepo.listDates(),
+          authRequired,
+          authUrl,
+          error,
+          refreshed: { code: target.code, noData: true },
+        });
+      }
+      const e = entries.get(target.code);
+      const hasData = Boolean(e?.flow || e?.margin || e?.north || e?.short || e?.south);
+      // 有数据则合并落库；无数据不落库，维持最近日期视图并提示。
+      // noData 且库中有历史时返回的就是最近日期快照视图，按实际标注 fromDb/isHistorical，前端才能显示历史提示而不误标「上次刷新」
+      if (e && hasData) {
+        mergeSingleRefresh(fundFlowSnapshotRepo, target.code, today, {
+          flow: e.flow,
+          margin: e.margin,
+          north: e.north,
+          short: e.short,
+          south: e.south,
+          summary: e.summary,
+        });
+      }
+      const dates = fundFlowSnapshotRepo.listDates();
+      const viewDate = hasData ? today : dates[0] ?? today;
+      return res.json(
+        fromSnapshot(hasData ? today : dates.length > 0 ? viewDate : null, {
+          fromDb: hasData || dates.length > 0,
+          isHistorical: !hasData && viewDate !== today,
+          refreshed: { code: target.code, noData: !hasData },
+          error,
+        })
+      );
+    }
 
     const plan = await snapshotLoadPlan(fundFlowSnapshotRepo, req.query.force === "1");
     if (plan) return res.json(fromSnapshot(plan.loadDate, plan));
@@ -1385,7 +1432,8 @@ const windEventsRoute = getRoute("/api/wind-events", async (req, res) => {
 });
 
 // Wind 资金流向：万得 MCP stock_get_money_flow_analysis（主力资金/融资融券/陆股通/成交活跃度等）。
-// ?date= 读该日历史快照；不带参数时按交易日规则读库或联机（见 snapshotLoadPlan）；?force=1（页面「刷新资金」）强制全量实时抓取并更新当日快照
+// ?date= 读该日历史快照；不带参数时按交易日规则读库或联机（见 snapshotLoadPlan）；?force=1（页面「刷新资金」）强制全量实时抓取并更新当日快照；
+// ?code= 仅实时抓取这一只（页面「单独刷新」）
 const windMoneyFlowRoute = getRoute("/api/wind-moneyflow", async (req, res) => {
   try {
     const rows = holdingRepo.list();
@@ -1411,6 +1459,53 @@ const windMoneyFlowRoute = getRoute("/api/wind-moneyflow", async (req, res) => {
       };
     };
     if (SNAP_DATE_RE.test(queryDate)) return res.json(fromSnapshot(queryDate));
+
+    // —— 单独刷新（?code=）：仅实时抓取一只股票，当日记录优先、其余持仓从最近日期记录补底合并落库 ——
+    const singleCode = String(req.query.code ?? "").trim();
+    if (singleCode) {
+      const target = rows.find((r) => r.code === singleCode);
+      if (!target) return res.status(404).json({ error: "持仓中不存在该证券" });
+      let payload: unknown = null;
+      let fetchError: string | null = null;
+      let configMissing = false;
+      try {
+        const entries = await fetchWindMoneyFlow([{ code: target.code, name: target.name }]);
+        const e = entries.get(target.code);
+        payload = e?.moneyflow ? { moneyflow: e.moneyflow, error: e.error ?? "" } : null;
+        // 透传 per-holding 错误（无数据或抓取失败时均供前端具体提示）
+        fetchError = e?.error ?? null;
+      } catch (e: any) {
+        // fetchWindMoneyFlow 仅在 Key 缺失时抛出
+        configMissing = true;
+        fetchError = String(e?.message ?? e);
+      }
+      if (configMissing) {
+        return res.json({
+          items: [],
+          date: null,
+          fromDb: false,
+          snapshotDate: null,
+          availableDates: windMoneyFlowSnapshotRepo.listDates(),
+          configMissing: true,
+          refreshed: { code: target.code, noData: true },
+          error: fetchError,
+        });
+      }
+      // 有数据则合并落库；无数据不落库，维持最近日期视图并提示。
+      // noData 且库中有历史时返回的就是最近日期快照视图，按实际标注 fromDb/isHistorical，前端才能显示历史提示而不误标「上次刷新」
+      if (payload) mergeSingleRefresh(windMoneyFlowSnapshotRepo, target.code, today, payload);
+      const dates = windMoneyFlowSnapshotRepo.listDates();
+      const viewDate = payload ? today : dates[0] ?? today;
+      return res.json(
+        fromSnapshot(payload ? today : dates.length > 0 ? viewDate : null, {
+          fromDb: payload !== null || dates.length > 0,
+          snapshotDate: viewDate,
+          isHistorical: payload === null && viewDate !== today,
+          refreshed: { code: target.code, noData: payload === null },
+          error: fetchError,
+        })
+      );
+    }
 
     // 走到联机分支的只有两种情况：刷新按钮（force=1），或今日为交易日而库里还没有当日快照——此时全量抓取
     const plan = await snapshotLoadPlan(windMoneyFlowSnapshotRepo, req.query.force === "1");

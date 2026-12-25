@@ -53,12 +53,12 @@
 | `refreshed` | `{code, noData}` | 仅「单股票单独刷新」（`?code=`）响应携带；`noData=true` 表示该股当日无数据 |
 | `error` | string \| null | 顶层错误（Key 缺失、KEY 列表全部不可用、MCP 连接失败，或全量刷新时的全部/部分失败汇总）；per-holding 错误在 item 内 |
 
-通用查询参数（除 `/api/wind-moneyflow` 不支持 `?code=` 外，其余 8 个 Wind 路由均支持）：
+通用查询参数（9 个 Wind 路由均支持 `?code=`；westock 的 `/api/fund-flow` 同样支持 `?code=`）：
 
 | 参数 | 说明 |
 |---|---|
 | `?date=YYYY-MM-DD` | 读指定日期的历史快照（不发起 MCP 调用） |
-| `?code=sh600519` | 仅实时抓取这一只持仓（单独刷新），合并落库（`/api/wind-moneyflow` 不支持） |
+| `?code=sh600519` | 仅实时抓取这一只持仓（单独刷新），合并落库；无数据不落库并返回 `refreshed.noData=true` |
 | `?force=1` | 强制全量实时抓取当日数据并合并更新当日快照（全部 Key 冷却中时自动清空冷却重试） |
 
 数据存储：各路由结果按 `(code, date)` 主键存入对应快照表并采用合并写（新 payload 的 null/空字段保留旧值）：`wind_news` / `wind_events` / `wind_valuation` / `wind_updates` / `wind_profile` 存主库 `data/portfolio.db`，`wind_consensus` / `wind_risk` / `wind_moneyflow` / `wind_technical` 存独立库 `data/winddata.db`。
@@ -203,7 +203,7 @@
 | `基金机构持仓` | `报告期`、`字段: string[4]`、`最近5日: any[10][4]` |
 | `十大流通股东变化` | `字段: string[5]`、`最近5日: any[4][5]` |
 
-注：该路由按交易日规则决定读库还是联机（非交易日、或交易日且库内已有当日快照时直接读库；联机抓取一律全量，不做单只补抓），不适用最近日期优先三规则，也不支持 `?code=` 单独刷新。
+注：该路由按交易日规则决定读库还是联机（非交易日、或交易日且库内已有当日快照时直接读库；联机抓取一律全量，不做单只补抓），不适用最近日期优先三规则；但支持 `?code=` 单独刷新——只实时抓取这一只（1 次 MCP 调用），有数据则合并落库（当日记录优先、其余持仓从最近日期记录补底），无数据不落库并返回 `refreshed.noData=true`。
 
 ### 5.3 stock_get_company_valuation（估值）
 
