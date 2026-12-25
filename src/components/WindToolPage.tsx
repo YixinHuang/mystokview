@@ -12,6 +12,8 @@ export interface WindToolPageConfig {
   apiUrl: string; // 无参数时即按此地址请求（数据存储规则在后端）
   refreshLabel: string;
   emptyHint: string;
+  /** 非股票持仓（条目 unsupported）的提示文案，不传则照常渲染；只有后端声明了 stockOnly 的页面需要传 */
+  unsupportedHint?: string;
   /** 自定义行内数据渲染（不传则用 JsonView 通用渲染） */
   renderData?: (data: any) => ReactNode;
 }
@@ -19,16 +21,29 @@ export interface WindToolPageConfig {
 function ToolRow({
   entry,
   emptyHint,
+  unsupportedHint,
   renderData,
   singleLoading,
   onRefreshOne,
 }: {
   entry: WindToolEntry;
   emptyHint: string;
+  unsupportedHint?: string;
   renderData?: (data: any) => ReactNode;
   singleLoading: boolean;
   onRefreshOne: (code: string) => void;
 }) {
+  if (entry.unsupported && unsupportedHint) {
+    return (
+      <div style={{ padding: "12px 4px", borderBottom: "1px solid var(--td-component-stroke)" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
+          <span style={{ fontWeight: 600 }}>{entry.name}</span>
+          <Tag size="small" variant="outline">{entry.code}</Tag>
+        </div>
+        <div style={{ fontSize: 13, color: "var(--td-text-color-secondary)" }}>{unsupportedHint}</div>
+      </div>
+    );
+  }
   return (
     <div style={{ padding: "12px 4px", borderBottom: "1px solid var(--td-component-stroke)" }}>
       <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
@@ -236,6 +251,7 @@ export default function WindToolPage({ config }: { config: WindToolPageConfig })
                 key={e.code}
                 entry={e}
                 emptyHint={config.emptyHint}
+                unsupportedHint={config.unsupportedHint}
                 renderData={config.renderData}
                 singleLoading={singleLoading === e.code}
                 onRefreshOne={refreshOne}

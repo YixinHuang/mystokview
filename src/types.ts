@@ -326,6 +326,8 @@ export interface WindToolEntry {
   name: string;
   data: any; // 工具返回的异构 JSON
   error: string | null;
+  /** 非股票（ETF/LOF 等）：仅声明了 stockOnly 的路由返回（Wind估值），万得该工具仅支持股票、不抓取 */
+  unsupported?: boolean;
 }
 
 export interface WindToolPayload {

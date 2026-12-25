@@ -1588,6 +1588,8 @@ function windToolRoute(
   repo: SnapshotRepo,
   tool: string,
   opts?: {
+    /** 该工具只接受股票代码时开启（仅 Wind估值）：非股票不抓取、条目标 unsupported */
+    stockOnly?: boolean;
     /** 主体数据就绪后的逐持仓补充抓取（仅 wind-technical 传入），失败只记日志不影响主体数据 */
     postFetch?: (
       entries: Map<string, WindToolHoldingResult>,
@@ -1609,6 +1611,20 @@ function windToolRoute(
       console.warn(`[wind] ${path} 补充指标失败:`, e?.message ?? e);
     }
   }
+
+  /** 响应条目：stockOnly 的路由对非股票带 unsupported，且不展示库里残留的抓取错误（以前把 ETF 传给万得留下的「不是一个有效的股票代码」） */
+  const toItems = (rows: HoldingRow[], snaps: Map<string, any>) =>
+    opts?.stockOnly
+      ? rows.map((r) => {
+          const unsupported = !isStockCode(r.code);
+          const p = unsupported ? undefined : snaps.get(r.code);
+          return { code: r.code, name: r.name, data: p?.data ?? null, error: p?.error || null, unsupported };
+        })
+      : rows.map((r) => {
+          const p = snaps.get(r.code);
+          return { code: r.code, name: r.name, data: p?.data ?? null, error: p?.error || null };
+        });
+
   const handler = getRoute(path, async (req, res) => {
     try {
       const rows = holdingRepo.list();
@@ -1619,10 +1635,7 @@ function windToolRoute(
       if (SNAP_DATE_RE.test(queryDate)) {
         const snaps = repo.getByDate(queryDate);
         return res.json({
-          items: rows.map((r) => {
-            const p = snaps.get(r.code);
-            return { code: r.code, name: r.name, data: p?.data ?? null, error: p?.error || null };
-          }),
+          items: toItems(rows, snaps),
           date: queryDate,
           fromDb: true,
           snapshotDate: queryDate,
@@ -1642,7 +1655,7 @@ function windToolRoute(
         let fetchError: string | null = null;
         let configMissing = false;
         try {
-          const entries = await fetchWindToolData([{ code: target.code, name: target.name }], tool);
+          const entries = await fetchWindToolData([{ code: target.code, name: target.name }], tool, { stockOnly: opts?.stockOnly });
           await runPostFetch(entries, [{ code: target.code, name: target.name }], today);
           const e = entries.get(target.code);
           payload = e?.data != null ? { data: e.data, error: e.error ?? "" } : null;
@@ -1659,10 +1672,7 @@ function windToolRoute(
         const dates = repo.listDates();
         const viewDate = payload ? today : dates[0] ?? today;
         const snaps = repo.getByDate(viewDate);
-        const items = rows.map((r) => {
-          const p = snaps.get(r.code);
-          return { code: r.code, name: r.name, data: p?.data ?? null, error: p?.error || null };
-        });
+        const items = toItems(rows, snaps);
         return res.json({
           items,
           date: payload ? today : dates.length > 0 ? viewDate : null,
@@ -1683,10 +1693,7 @@ function windToolRoute(
       if (!force && dates.length > 0) {
         const latest = dates[0];
         const snaps = repo.getByDate(latest);
-        const items = rows.map((r) => {
-          const p = snaps.get(r.code);
-          return { code: r.code, name: r.name, data: p?.data ?? null, error: p?.error || null };
-        });
+        const items = toItems(rows, snaps);
         return res.json({
           items,
           date: latest,
@@ -1706,7 +1713,8 @@ function windToolRoute(
       try {
         entries = await fetchWindToolData(
           rows.map((r) => ({ code: r.code, name: r.name })),
-          tool
+          tool,
+          { stockOnly: opts?.stockOnly }
         );
         await runPostFetch(entries, rows.map((r) => ({ code: r.code, name: r.name })), today);
         // payload 附带 per-holding 错误（空串表示无错误，可覆盖旧错误）；抓取失败仅存错误不清数据（合并写保留旧 data）
@@ -1728,10 +1736,7 @@ function windToolRoute(
       }
 
       const snaps = repo.getByDate(today);
-      const items = rows.map((r) => {
-        const p = snaps.get(r.code);
-        return { code: r.code, name: r.name, data: p?.data ?? null, error: p?.error || null };
-      });
+      const items = toItems(rows, snaps);
       res.json({
         items,
         date: null,
@@ -1750,7 +1755,7 @@ function windToolRoute(
   return handler;
 }
 
-const windValuationRoute = windToolRoute("/api/wind-valuation", windValuationSnapshotRepo, "stock_get_company_valuation");
+const windValuationRoute = windToolRoute("/api/wind-valuation", windValuationSnapshotRepo, "stock_get_company_valuation", { stockOnly: true });
 const windUpdatesRoute = windToolRoute("/api/wind-updates", windUpdatesSnapshotRepo, "stock_get_company_updates");
 const windTechnicalRoute = windToolRoute("/api/wind-technical", windTechnicalSnapshotRepo, "stock_get_technical_analysis", {
   // stock_get_technical_analysis 不含乖离率/心理线，从 get_stock_technicals（NL 问句）逐持仓补取，并入技术面数据

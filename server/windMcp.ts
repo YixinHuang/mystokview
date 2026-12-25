@@ -723,20 +723,29 @@ export async function fetchWindMoneyFlow(
 export interface WindToolHoldingResult {
   data: any; // 工具返回的 JSON（形状因工具而异，前端通用渲染）
   error: string | null; // 该持仓的抓取错误（如积分不足），null 表示正常
+  /** 非股票（ETF/LOF 等）：仅 stockOnly 时出现，未发起抓取 */
+  skipped?: boolean;
 }
 
-/** 逐持仓并发调用任一返回 JSON 的 stock_research 工具（1 次/持仓），data 为解析后的原始对象 */
+/** 逐持仓并发调用任一返回 JSON 的 stock_research 工具（1 次/持仓），data 为解析后的原始对象。
+ * stockOnly 为 true 时（该工具只接受股票代码）跳过非股票，结果里对应 skipped 条目 */
 export async function fetchWindToolData(
   holdings: Array<{ code: string; name: string }>,
   tool: string,
-  opts: { concurrency?: number } = {}
+  opts: { concurrency?: number; stockOnly?: boolean } = {}
 ): Promise<Map<string, WindToolHoldingResult>> {
   if (!loadWindApiKey()) throw new Error("未找到万得 API Key：请在环境变量（可写入项目根目录 .env）中配置 WIND_API_KEY_LIST（多个 Key 以 | 分隔）或 WIND_API_KEY，或在 ~/.wind-aifinmarket/config 中配置");
   const client = new WindMCPClient(WIND_STOCK_RESEARCH_ENDPOINT);
   const concurrency = opts.concurrency ?? 2;
   const result = new Map<string, WindToolHoldingResult>();
-  for (let i = 0; i < holdings.length; i += concurrency) {
-    const batch = holdings.slice(i, i + concurrency);
+  if (opts.stockOnly) {
+    for (const h of holdings) {
+      if (!isStockCode(h.code)) result.set(h.code, { data: null, error: null, skipped: true });
+    }
+  }
+  const targets = holdings.filter((h) => !result.has(h.code));
+  for (let i = 0; i < targets.length; i += concurrency) {
+    const batch = targets.slice(i, i + concurrency);
     await Promise.all(
       batch.map(async (h) => {
         const windCode = toWindCode(h.code);

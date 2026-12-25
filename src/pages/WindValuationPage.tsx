@@ -139,7 +139,7 @@ function ValuationView({ data }: { data: any }) {
 }
 
 /** Wind 估值：万得 MCP stock_get_company_valuation（当前估值/估值趋势/可比公司相对估值），
- * 专用紧凑布局保证单公司估值数据一屏呈现。 */
+ * 专用紧凑布局保证单公司估值数据一屏呈现。非股票持仓（ETF/LOF 等）只提示「Wind估值仅支持股票」 */
 export default function WindValuationPage() {
   // config 必须 memo：页面常驻仅 display 切换，App 任意菜单切换都会重渲染本页，
   // 未 memo 会导致 refresh 重建 → useEffect 重跑 → 每次切菜单重复请求
@@ -149,6 +149,7 @@ export default function WindValuationPage() {
       apiUrl: "/api/wind-valuation",
       refreshLabel: "刷新估值",
       emptyHint: "暂无估值数据（该标的可能无机构覆盖，或该次抓取失败，请刷新重试）",
+      unsupportedHint: "Wind估值仅支持股票",
       renderData: (data) => <ValuationView data={data} />,
     }),
     []
