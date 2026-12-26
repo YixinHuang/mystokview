@@ -7,6 +7,7 @@ import { callApi } from "../lib/api.js";
 import { ROOT, readCliVersion, readEnvFile } from "../lib/config.js";
 import { getHealth } from "../lib/daemon.js";
 import { dim, fmtDuration, green, outLine, printJson, red, yellow } from "../lib/output.js";
+import { readProviderState } from "../../server/providers.js";
 
 type Level = "ok" | "warn" | "fail";
 
@@ -103,10 +104,22 @@ export const doctorCmd: CommandSpec = {
       if (!configured("LLM_API_URL") && !configured("LLM_API_ULR")) llmMissing.push("LLM_API_URL");
       if (!configured("LLM_API_KEY")) llmMissing.push("LLM_API_KEY");
       if (!configured("LLM_MODEL_ID")) llmMissing.push("LLM_MODEL_ID");
-      if (llmMissing.length === 0) {
-        add("ok", "智能分析（LLM）", "智能分析（LLM）已配置");
+      // 智能分析优先用项目根 provider_config.json，没有可用条目才回退 .env 三项；只数条目，不读值
+      const providerState = readProviderState();
+      const usableProviders = providerState.providers.filter((p) => p.enabled).length;
+      if (usableProviders > 0) {
+        add("ok", "智能分析（LLM）", `智能分析（LLM）已配置（provider_config.json：共 ${providerState.providers.length} 个条目、${usableProviders} 个可用）`);
+      } else if (llmMissing.length === 0) {
+        add("ok", "智能分析（LLM）", "智能分析（LLM）已配置（.env 回退；provider_config.json 中没有可用条目）");
       } else {
-        add("warn", "智能分析（LLM）", `智能分析未配置（缺：${llmMissing.join("、")}）——ask 命令不可用，其它命令不受影响`);
+        add(
+          "warn",
+          "智能分析（LLM）",
+          `智能分析未配置（provider_config.json 中没有可用条目，且缺：${llmMissing.join("、")}）——ask 命令不可用，其它命令不受影响`
+        );
+      }
+      if (providerState.configError) {
+        add("warn", "provider_config.json", `模型配置文件读取失败：${providerState.configError}`);
       }
 
       if (configured("WIND_API_KEY_LIST") || configured("WIND_API_KEY") || hasWindConfigFile()) {

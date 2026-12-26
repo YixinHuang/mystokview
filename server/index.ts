@@ -37,7 +37,8 @@ import { WindMCPClient, fetchWindNews, fetchWindConsensus, fetchWindRisk, fetchW
 import type { WindToolHoldingResult } from "./windMcp.js";
 import { checkTradeDateCoverage, pickSnapshotLoadDate, shiftDate, summarizeTradeDates, summarizeTradeDays, type TradeDaySummary } from "./tradeDay.js";
 import { runHousekeeperTurn, type AgentStreamEvent } from "./agent.js";
-import { runAnalyzerTurn } from "./myagent.js";
+import { runAnalyzerTurn, testProviderConnection } from "./myagent.js";
+import { readProviderState, redactProviderState, selectProvider, getProviderForTest } from "./providers.js";
 import { stockAnalysisMarkdown, type StockAnalysisSection, type StockAnalysisPayload } from "./stockAnalysisMd.js";
 import { holdingsMarkdown } from "./holdingsMd.js";
 import { batchStatus, callRoute, registerBatchGroups, startBatch, type BatchApp, type BatchGroup, type BatchGroupDef, type BatchRefreshOutcome } from "./batch.js";
@@ -2194,6 +2195,39 @@ chatSseRoute("/api/chat", runHousekeeperTurn);
 // 历史接口按 chatdate 分组回看，读取逻辑与 Wind 一致预期等快照页一致
 chatSseRoute("/api/analyze", runAnalyzerTurn, "", analyzerHistory, "analyzer");
 
+// 智能分析的模型选择，配置见 server/providers.ts；列表是脱敏视图；
+// 切换只允许在已配置条目之间选择，接口不接受新增或修改条目——否则内网任何人都能把持仓数据引到任意外部地址；
+// 这三个路由不进 myagent.ts 的 http_request 白名单，模型不能给自己切模型
+app.get("/api/analyze/providers", (_req, res) => {
+  res.json(redactProviderState(readProviderState()));
+});
+
+app.put("/api/analyze/provider", (req, res) => {
+  const provider = req.body?.provider;
+  if (typeof provider !== "string" || !provider.trim()) {
+    return res.status(400).json({ error: "provider 必填（provider_config.json 中的 providerId）", ...redactProviderState(readProviderState()) });
+  }
+  const result = selectProvider(provider.trim());
+  res.status(result.status ?? 200).json({ ...(result.error ? { error: result.error } : {}), ...redactProviderState(result.state) });
+});
+
+// 每次测试都是一次计费调用：同一模型 10 秒内只允许测一次，防止连点
+const PROVIDER_TEST_COOLDOWN_MS = 10_000;
+const providerTestAt = new Map<string, number>();
+app.post("/api/analyze/providers/test", async (req, res) => {
+  const provider = req.body?.provider;
+  if (typeof provider !== "string" || !provider.trim()) return res.status(400).json({ error: "provider 必填（provider_config.json 中的 providerId）" });
+  const found = getProviderForTest(provider.trim());
+  if ("error" in found) return res.status(400).json({ error: found.error });
+  const now = Date.now();
+  const last = providerTestAt.get(found.provider.providerId) ?? 0;
+  if (now - last < PROVIDER_TEST_COOLDOWN_MS) {
+    return res.status(429).json({ error: `该模型刚测试过，请 ${Math.ceil((PROVIDER_TEST_COOLDOWN_MS - (now - last)) / 1000)} 秒后再试` });
+  }
+  providerTestAt.set(found.provider.providerId, now);
+  res.json(await testProviderConnection(found.provider));
+});
+
 // ---------- 健康检查 API ----------
 
 // CLI（mystokview）探活：只证明进程在运行，不调用 westock——/api/auth/status 要查 westock，
@@ -2224,4 +2258,17 @@ app.get("*", (_req, res, next) => {
 
 app.listen(PORT, () => {
   console.log(`[server] MyStokView API listening on http://localhost:${PORT}`);
+  const providerState = readProviderState();
+  const active = providerState.source === "file"
+    ? providerState.providers.find((p) => p.providerId === providerState.effectiveProvider)
+    : undefined;
+  if (active) {
+    const enabledCount = providerState.providers.filter((p) => p.enabled).length;
+    console.log(`[analyzer] 智能分析模型：${active.providerName}（${active.modelId}），共 ${providerState.providers.length} 个条目、${enabledCount} 个可用，配置来自 provider_config.json`);
+  } else if (providerState.source === "env") {
+    console.log("[analyzer] 智能分析模型：回退到 .env 的 LLM_API_URL / LLM_API_KEY / LLM_MODEL_ID");
+  } else {
+    console.warn("[analyzer] 智能分析尚未配置模型：请在项目根 provider_config.json 中添加并启用条目（可参考 provider_config.example.json）");
+  }
+  if (providerState.configError) console.warn("[analyzer] " + providerState.configError);
 });

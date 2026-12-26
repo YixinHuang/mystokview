@@ -504,6 +504,39 @@ export interface AnalyzerHistoryPayload {
   isHistorical: boolean;
 }
 
+/** 智能分析的可选模型条目（后端已脱敏：不含 Key 与接口地址） */
+export interface AnalyzerProvider {
+  providerId: string;
+  providerName: string;
+  /** 请求体 model 字段的值 */
+  modelId: string;
+  /** 最终是否可用于智能分析（enabled 开关、配置完整性、supportsTools、api.type 综合判定） */
+  enabled: boolean;
+  supportsTools: boolean;
+  /** 配置完整，可做「测试连接」 */
+  testable: boolean;
+  /** 不可用原因，可用时没有 */
+  reason?: string;
+}
+
+/** GET /api/analyze/providers 响应：模型配置的脱敏视图 */
+export interface AnalyzerProvidersPayload {
+  source: "file" | "env" | "none";
+  selectedProvider: string | null;
+  /** 实际使用的 providerId（source=env 时为 "env"） */
+  effectiveProvider: string | null;
+  providers: AnalyzerProvider[];
+  configError?: string;
+  warnings?: string[];
+}
+
+/** POST /api/analyze/providers/test 响应 */
+export interface AnalyzerProviderTestResult {
+  ok: boolean;
+  latencyMs: number;
+  message: string;
+}
+
 /** 个股分析的持仓下拉选项 */
 export interface StockAnalysisHolding {
   code: string;

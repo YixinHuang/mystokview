@@ -52,7 +52,10 @@ npm install
 # 3.（可选）配置环境变量，复制示例并按需修改
 cp .env.example .env
 
-# 4. 开发模式：同时启动前端(5173)与后端(3001)
+# 4.（可选，推荐）配置智能分析的模型：复制模板后填入各模型的 Key
+cp provider_config.example.json provider_config.json
+
+# 5. 开发模式：同时启动前端(5173)与后端(3001)
 npm run dev
 # 浏览器打开 http://localhost:5173
 
@@ -115,12 +118,46 @@ npm run setup          # 等价于 bash scripts/check-prereqs.sh
 |---|---|---|
 | `PORT` | `3001` | 后端服务端口（前端 Vite 已代理 `/api` 到该端口） |
 | `CODEBUDDY_API_KEY` | 空 | 可选。AI 持仓管家的鉴权方式之一；也可改用 `npx codebuddy login` 浏览器登录（推荐，无需填 Key） |
-| `LLM_API_URL` | 空 | 智能分析引擎的 OpenAI 兼容 `chat/completions` 接口地址（完整地址或以 `/v1` 结尾的 base 地址均可，兼容旧拼写 `LLM_API_ULR`） |
-| `LLM_API_KEY` | 空 | 智能分析引擎的接口密钥 |
-| `LLM_MODEL_ID` | 空 | 智能分析引擎的模型 ID（如 `glm-4.7` / `deepseek-chat`） |
+| `LLM_API_URL` | 空 | 回退配置：智能分析引擎的 OpenAI 兼容 `chat/completions` 接口地址（完整地址或以 `/v1` 结尾的 base 地址均可，兼容旧拼写 `LLM_API_ULR`）；`provider_config.json` 没有可用条目时才生效 |
+| `LLM_API_KEY` | 空 | 回退配置：智能分析引擎的接口密钥；`provider_config.json` 没有可用条目时才生效 |
+| `LLM_MODEL_ID` | 空 | 回退配置：智能分析引擎的模型 ID（如 `glm-4.7` / `deepseek-chat`）；`provider_config.json` 没有可用条目时才生效 |
 | `WIND_API_KEY_LIST` | 空 | 可选。Wind（万得 MCP）的多个 API Key，以竖线分隔（如 `key1 \| key2`）。某个 Key 积分不足或认证失败（401）时自动切换到下一个重试；列表里的 Key 都不可用时，页面提示「已尝试当前配置的 KEY 列表均无法正常使用」，充值后点该页的刷新按钮即可重试。配置后优先于 `WIND_API_KEY` |
 | `WIND_API_KEY` | 空 | 可选。单个 Wind API Key；未配置时回退读 `~/.wind-aifinmarket/config` |
 | `WIND_API_QPS` | `2` | 可选。Wind（万得 MCP）接口的调用频率上限，即每秒请求数（QPS），仅用于万得 MCP 的限流。可带小数（最多 3 位），如 `1.5` 表示每秒最多请求 1.5 次，也即 2 秒内最多请求 3 次；未配置或配置无效（非正数、小数超过 3 位）时用默认值 `2`，配置无效会在后端日志告警。修改后重启后端生效，启动日志会打出生效值 |
+
+### 智能分析的模型配置（provider_config.json）
+
+推荐用项目根的 `provider_config.json` 维护智能分析的模型列表，可在「智能分析」页面右上角下拉切换模型。开始使用：复制模板 `cp provider_config.example.json provider_config.json`，把各条目的 `config.access.apiKey` 换成真实 Key（模板里的 Key 为占位文本）。没有这个文件时行为与以前相同——`.env` 的 `LLM_API_URL` / `LLM_API_KEY` / `LLM_MODEL_ID` 三项仍可用，页面不显示模型下拉。
+
+| 字段 | 说明 |
+|---|---|
+| `config.providerOrder` | 页面下拉的展示顺序，引用条目的 `providerId` |
+| `config.selectedprovider` | 当前选择的 `providerId`，由服务端在页面切换时写回 |
+| `config.providerList` | 全部模型条目（条目字段如下） |
+| 条目 `providerId` | 条目标识（不是模型 ID），`providerOrder` / `selectedprovider` 引用它 |
+| 条目 `providerName` | 页面展示名 |
+| 条目 `enabled` | 是否启用，缺省 `true` |
+| 条目 `supportsTools` | 可选，缺省 `true`；为 `false` 表示该模型不支持工具调用（智能分析靠 function calling 取数，无法使用） |
+| 条目 `config.access.apiKey` | 该模型的 API Key |
+| 条目 `config.api.baseUrl` | 接口地址，兼容完整端点（以 `/chat/completions` 结尾）与 base 地址（如 `…/v4/`、`https://api.deepseek.com`）；`config.api.type` 缺省或为 `openai-chat-completions` |
+| 条目 `config.ModelId` | 请求体 `model` 字段的值（真正的模型 ID） |
+
+**「可用」与「生效」规则**：条目 `enabled` 为 `true`，且 `access.apiKey` / `api.baseUrl` / `ModelId` 齐全、地址是合法的 http(s) 地址、`supportsTools` 不为 `false`、`api.type` 缺省或为 `openai-chat-completions`，才算可用；否则不可用并带中文原因（配置不完整 / 地址不合法 / 未启用 / 不支持工具调用 / 接口类型不支持）。生效时先看 `selectedprovider` 指向的条目，可用就用它；否则用 `providerOrder` 里第一个可用的条目（页面标题下橙色提示「所选模型不可用，当前实际使用 X」）；一个可用条目都没有时回退 `.env` 的 `LLM_API_URL` / `LLM_API_KEY` / `LLM_MODEL_ID`（兼容旧拼写 `LLM_API_ULR`）；也没有则智能分析提示「尚未配置」。
+
+**读取与写回**：每次请求都会重新读文件，改完配置无需重启后端。读取较宽松——条目里不认识的字段（如 `group`）原样保留，顶层没有 `config` 包裹也接受；写回时只改 `selectedprovider`、其余字段不动，并把文件格式规整为 2 空格缩进（首次切换后手工对齐的空格会消失，属正常）。文件不是合法 JSON 时服务不会崩溃：页面橙色提示原因、切换接口返回 500，智能分析回退 `.env`（若有）或提示修正。
+
+**页面操作**：
+
+- 页头右侧的模型下拉按 `providerOrder` 顺序显示「providerName · ModelId」，不可用条目置灰并在标签里注明原因；选择即切换（成功提示、失败回滚），流式输出期间禁用；窗口聚焦时重新拉取，多个标签页切换后能同步。
+- 模型来源是 `.env` 回退或尚未配置时不显示下拉；文件里有条目时仍显示「测试连接」按钮。
+- 「测试连接」按智能分析的实际调用方式（流式 + 工具定义）向模型发一次最小请求，收到首个有效数据块即判定成功并立即断开，按钮弹窗逐条列出条目（含未启用的），就地显示结果；**每测试一次产生一次计费调用**，同一模型 10 秒内只能测一次。
+- 标题下的橙色提示：配置文件读不懂（带原因），或所选条目不可用（带原因与当前实际使用的模型）。
+- 模型选择是服务端的全局状态：网页与 CLI `mystokview ask` 共用同一个当前模型，重启后保留。
+
+**注意事项**：
+
+- 文件含各模型的真实 Key，已被 `.gitignore` 忽略，请勿提交或外传；`scripts/make-release.sh` 与 `install.sh` 的排除列表都已排除它（发行包不带、升级安装不覆盖目标机自己的文件）；`scripts/backup.sh` 的备份包会包含它，与 `.env` 一样需妥善保管。
+- Linux 发行版安装（`install.sh`）目录归运行用户所有，可正常写回；若手工以 root 创建了该文件导致切换报「写入失败」，执行 `chown mystokview:mystokview provider_config.json`（运行用户由安装时的 `APP_USER` 决定，默认 `mystokview`）。
 
 ---
 
@@ -141,7 +178,7 @@ npx codebuddy login     # 浏览器登录（推荐）
 
 ## AI 智能分析
 
-「智能分析」是独立于 CodeBuddy 的第二个 AI 功能，功能上**完整覆盖持仓管家**（持仓查改增删、行情查询），并叠加多维研究数据分析。后端 `server/myagent.ts` 直连 OpenAI 兼容的 `chat/completions` 接口（`.env` 配置 `LLM_API_URL` / `LLM_API_KEY` / `LLM_MODEL_ID`），自研「模型 ↔ 工具」循环——模型通过 `http_request` 工具（GET/POST/PATCH/DELETE）调用本应用 API：持仓的查改增删、行情、技术面、资金面、一致预期、新闻研报、Wind 快照等，最多 15 轮工具调用。
+「智能分析」是独立于 CodeBuddy 的第二个 AI 功能，功能上**完整覆盖持仓管家**（持仓查改增删、行情查询），并叠加多维研究数据分析。后端 `server/myagent.ts` 直连 OpenAI 兼容的 `chat/completions` 接口（模型配置见上文「智能分析的模型配置」，`.env` 三项为回退），自研「模型 ↔ 工具」循环——模型通过 `http_request` 工具（GET/POST/PATCH/DELETE）调用本应用 API：持仓的查改增删、行情、技术面、资金面、一致预期、新闻研报、Wind 快照等，最多 15 轮工具调用。
 
 与持仓管家的差异：
 
@@ -151,6 +188,7 @@ npx codebuddy login     # 浏览器登录（推荐）
 - 历史对话按日期回看：与 Wind 快照页同款交互（右上日期选择、左上「历史快照」日期标签、最近日期优先展示），历史视图只读，「今日对话」按钮回到当天；日期标签只展示最近 10 个对话日期，不做快照页的「最多 14 个」抽稀；
 - 工具仅限本应用 API（path 必须以 / 开头），并受端点白名单约束——仅开放持仓管理、行情与研究数据查询接口，拒绝调用对话、批量处理与导出接口，且禁止对研究快照接口传 `force` 或对 Wind 快照接口传 `code` 强刷消耗积分；会话历史共用 `chat_messages` 表（含 `chatdate` 对话日期列），按 `sessionId = analyzer` 隔离。
 - 个股分析取数：分析单只个股时调用 `GET /api/stock-analysis?code=&date=` 读取该股在本地各数据表中的快照（只读，不触发实时抓取）。取数日期口径为「当日为 A 股交易日取当日，否则取最近一个 A 股交易日」：由 `GET /api/trade-calendar` 判定（优先查本地交易日表 `trandate`，今日不在表的已录入区间内时改查 westock 交易日历，westock 不可用时退化为按周一至周五推断，不含法定节假日；按日缓存），引擎在每轮对话开始时解析并把日期写给模型，模型漏传日期、或在非交易日传了今天时由引擎自动改写，用户明确指定的其他日期保持不变。送入模型时，行情缓存、Wind 技术分析、Wind 资金流向、Wind 估值、Wind 一致预期、Wind 风险指标、资金流向 7 张表的数据保持完整，公司画像、事件、公司动态、新闻、研报、大宗交易等表会压缩（长文本只留开头片段、列表只留前若干项）。
+- 模型下拉与「测试连接」：页面右上角下拉按 `provider_config.json` 的 `providerOrder` 列出模型（不可用条目置灰并注明原因），选择即切换并写回 `selectedprovider`，流式输出期间禁用；「测试连接」弹窗逐条测试条目（含未启用的），每次测试产生一次计费调用。所选条目不可用或配置读取失败时标题下有橙色提示。
 
 ---
 
@@ -207,7 +245,7 @@ npx codebuddy login     # 浏览器登录（推荐）
 | 分组 | 命令 | 说明 |
 |---|---|---|
 | 服务 | `status` / `start` / `stop` / `restart` | 服务生命周期；`start -f`（`--foreground`）前台运行，等价 `npm start`；`status` 在服务未运行时退出码为 3 |
-| 服务 | `doctor` | 环境体检：Node 版本、依赖、服务、westock 授权，以及智能分析（LLM）/ 万得 / 持仓管家的配置项是否就绪；只显示配置项有无，不显示值 |
+| 服务 | `doctor` | 环境体检：Node 版本、依赖、服务、westock 授权，以及智能分析（LLM）/ 万得 / 持仓管家的配置项是否就绪；只显示配置项有无，不显示值；智能分析先看 `provider_config.json`（只显示条目数量），没有可用条目再看 `.env` 回退 |
 | 持仓 | `holdings`（别名 `ls`） | 持仓明细表与概览（总市值、浮动盈亏、权重），格式同页面 |
 | 持仓 | `add <代码\|名称> -q <数量> -c <成本价> [--date YYYY-MM-DD] [--name 名称]` | 新增持仓；只写名称时由服务端自动搜索证券代码 |
 | 持仓 | `update <代码\|名称> [-q 数量] [-c 成本价]` | 修改数量 / 成本价，逐项打印「原值 → 新值」 |
@@ -276,6 +314,7 @@ mystokview/
 │   ├── batch.ts             批量处理的后台任务、进程内调用路由与结果判定
 │   ├── agent.ts             持仓管家（CodeBuddy Agent SDK 封装、系统提示词、SSE 事件流）
 │   ├── myagent.ts           智能分析（OpenAI 兼容流式对话 + 工具循环与端点白名单）
+│   ├── providers.ts         智能分析的模型配置：读取、生效判定、切换写回、脱敏
 │   ├── stockAnalysisMd.ts   个股分析汇总结果转 Markdown 纯函数（块级渲染函数 `markdownBlock` 供 CLI 复用）
 │   └── holdingsMd.ts        持仓明细转 Markdown 纯函数
 ├── cli/
@@ -335,6 +374,7 @@ mystokview/
 ├── vite.config.ts           代理 /api → localhost:3001
 ├── tsconfig.json            TypeScript 严格模式配置
 ├── .env.example             环境变量示例
+├── provider_config.example.json  智能分析的模型配置模板
 └── package.json
 ```
 
@@ -353,7 +393,9 @@ mystokview/
 
 - **行情总显示"缓存 / 来自缓存"？** —— `westock` 未安装或未授权，按上文"westock 安装与授权"完成扫码登录。
 - **AI 管家回复失败 / 提示未登录？** —— CodeBuddy CLI 尚未登录，终端执行 `npx codebuddy login`，或配置 `CODEBUDDY_API_KEY`。
-- **智能分析提示「尚未配置」/ 鉴权失败？** —— 检查 `.env` 中 `LLM_API_URL` / `LLM_API_KEY` / `LLM_MODEL_ID` 是否正确，修正后重启后端。
+- **智能分析提示「尚未配置」/ 鉴权失败？** —— 先看页面右上角的模型下拉与橙色提示；鉴权 / 404 / 超时类错误按提示检查 `provider_config.json` 对应条目的 `access.apiKey` / `api.baseUrl` / `ModelId`，修正后无需重启；`provider_config.json` 没有可用条目时才用 `.env` 三项（改 `.env` 需重启后端）。
+- **切换模型提示写入 `provider_config.json` 失败？** —— Linux 下多为文件属主问题（如手工以 root 创建了该文件），把文件属主改为运行用户即可：`chown mystokview:mystokview provider_config.json`（运行用户由安装时的 `APP_USER` 决定，默认 `mystokview`）。
+- **`provider_config.json` 读取失败？** —— 多为手工编辑留下的多余逗号或注释，JSON 不支持注释与尾逗号；按页面橙色提示修正后无需重启。
 - **批量处理的结果清空了 / 提示已有任务在执行？** —— 进度与结果只在服务内存里，重启服务（开发模式下改动后端代码也会自动重启）会清空；提示「已有批量处理任务在执行」说明另一类正在跑，等它结束再点。
 - **端口冲突？** —— 后端默认 3001；CodeBuddy CLI 默认 58145 已由应用动态端口规避，若仍冲突可在 `.env` 改 `PORT`。
 - **生产部署后前端空白？** —— 需先 `npm run build` 生成 `dist/`，再用 `npm start` 启动（Express 会托管 `dist/`）。

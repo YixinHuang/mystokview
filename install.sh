@@ -66,7 +66,7 @@ fi
 # 数组展开（"${EXCLUDES[@]}"）才能正确剥离 '*.log' 的引号且无 glob 风险；
 # 旧写法 $EXCLUDES 无引号展开时 rsync/tar 收到的是带引号的 '*.log'，永不匹配
 EXCLUDES=(--exclude=node_modules --exclude=dist --exclude=data --exclude='*.tar'
-  --exclude=.env --exclude='*.log' --exclude=.git --exclude=release
+  --exclude=.env --exclude=provider_config.json --exclude='*.log' --exclude=.git --exclude=release
   --exclude=.DS_Store --exclude=.workbuddy --exclude=.codebuddy
   --exclude=wind-mcp-doc --exclude='coderevewreport*.md')
 log "复制应用到 $INSTALL_DIR"

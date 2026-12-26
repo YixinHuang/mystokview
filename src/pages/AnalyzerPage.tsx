@@ -1,10 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Button, Card, Input, Tag, MessagePlugin, Space } from "tdesign-react";
+import { Button, Card, Dialog, Input, Tag, MessagePlugin, Select, Space } from "tdesign-react";
 import { RefreshIcon, SendIcon } from "tdesign-icons-react";
 import { SnapshotDatePicker, SnapshotDateTags } from "../components/snapshot";
 import MarkdownView from "../components/MarkdownView";
 import { shanghaiToday } from "../utils";
-import type { AnalyzerHistoryPayload, ChatMessage } from "../types";
+import type {
+  AnalyzerHistoryPayload,
+  AnalyzerProvider,
+  AnalyzerProvidersPayload,
+  AnalyzerProviderTestResult,
+  ChatMessage,
+} from "../types";
 
 const SESSION_ID = "analyzer";
 
@@ -27,6 +33,11 @@ export default function AnalyzerPage() {
   const [isHistorical, setIsHistorical] = useState(false);
   const [availableDates, setAvailableDates] = useState<string[]>([]);
   const listRef = useRef<HTMLDivElement>(null);
+  const [providers, setProviders] = useState<AnalyzerProvidersPayload | null>(null);
+  const [switching, setSwitching] = useState(false);
+  const [testOpen, setTestOpen] = useState(false);
+  const [testingId, setTestingId] = useState<string | null>(null);
+  const [testResults, setTestResults] = useState<Record<string, AnalyzerProviderTestResult>>({});
 
   // 与 Wind 快照页同款读取逻辑：无 date 返回最近日期优先，带 date 返回该日对话
   const loadHistory = useCallback(async (date?: string | null) => {
@@ -46,6 +57,75 @@ export default function AnalyzerPage() {
   useEffect(() => {
     loadHistory();
   }, [loadHistory]);
+
+  const loadProviders = useCallback(async () => {
+    try {
+      const resp = await fetch("/api/analyze/providers");
+      if (!resp.ok) return;
+      setProviders(await resp.json());
+    } catch {
+      /* 模型列表加载失败静默忽略，保持原值 */
+    }
+  }, []);
+
+  useEffect(() => {
+    loadProviders();
+  }, [loadProviders]);
+
+  // 模型选择是服务端全局状态，其它标签页或 CLI 切换后回到本页时同步
+  useEffect(() => {
+    window.addEventListener("focus", loadProviders);
+    return () => window.removeEventListener("focus", loadProviders);
+  }, [loadProviders]);
+
+  const switchProvider = async (providerId: string) => {
+    setSwitching(true);
+    try {
+      const resp = await fetch("/api/analyze/provider", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: providerId }),
+      });
+      const body = await resp.json().catch(() => null);
+      if (resp.ok && body) {
+        setProviders(body);
+        const p = body.providers?.find((x: AnalyzerProvider) => x.providerId === providerId);
+        MessagePlugin.success(`已切换到 ${p ? providerLabel(p) : providerId}`);
+      } else {
+        if (body?.providers) setProviders(body);
+        MessagePlugin.error(body?.error ?? "切换失败");
+      }
+    } catch {
+      MessagePlugin.error("切换失败");
+    } finally {
+      setSwitching(false);
+    }
+  };
+
+  const testProvider = async (p: AnalyzerProvider) => {
+    setTestingId(p.providerId);
+    try {
+      let result: AnalyzerProviderTestResult;
+      try {
+        const resp = await fetch("/api/analyze/providers/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ provider: p.providerId }),
+        });
+        const body = await resp.json().catch(() => null);
+        if (resp.ok) {
+          result = body ?? { ok: false, latencyMs: 0, message: "测试失败" };
+        } else {
+          result = { ok: false, latencyMs: 0, message: body?.error ?? "测试失败" };
+        }
+      } catch (e: any) {
+        result = { ok: false, latencyMs: 0, message: e?.message ?? "测试失败" };
+      }
+      setTestResults((prev) => ({ ...prev, [p.providerId]: result }));
+    } finally {
+      setTestingId(null);
+    }
+  };
 
   const pickDate = (v: string | null) => {
     setSelectedDate(v);
@@ -166,6 +246,21 @@ export default function AnalyzerPage() {
     }
   };
 
+  const providerName = (id: string) =>
+    providers?.providers.find((p) => p.providerId === id)?.providerName ?? id;
+  // 条目的展示名：名称与模型 ID 用「·」连接，缺模型 ID 时只显示名称
+  const providerLabel = (p: AnalyzerProvider) => [p.providerName, p.modelId].filter(Boolean).join(" · ");
+  const selectedEntry = providers?.selectedProvider
+    ? providers.providers.find((p) => p.providerId === providers.selectedProvider)
+    : undefined;
+  const providerNotice = providers?.configError
+    ? `模型配置 provider_config.json 读取失败：${providers.configError}。修正后无需重启服务`
+    : providers?.selectedProvider &&
+        providers.effectiveProvider &&
+        providers.selectedProvider !== providers.effectiveProvider
+      ? `所选模型「${providerName(providers.selectedProvider)}」不可用（${selectedEntry?.reason ?? ""}），当前实际使用「${providerName(providers.effectiveProvider)}」`
+      : null;
+
   return (
     // 上限 1000（宽于持仓管家的 900）：助手回复以宽表格为主，9 列持仓表不折行约需 870px
     <div style={{ maxWidth: 1000, margin: "0 auto", height: "calc(100vh - 40px)", display: "flex", flexDirection: "column" }}>
@@ -181,8 +276,29 @@ export default function AnalyzerPage() {
               正在展示 {viewDate} 的历史对话，如需最新对话请点击「今日对话」
             </span>
           ) : null}
+          {providerNotice && (
+            <div style={{ fontSize: 12, color: "#e37318" }}>{providerNotice}</div>
+          )}
         </div>
         <Space>
+          {providers && providers.source === "file" && providers.providers.length > 0 && (
+            <Select
+              style={{ width: 300 }}
+              value={providers.effectiveProvider ?? undefined}
+              disabled={streaming || switching}
+              placeholder="选择模型"
+              options={providers.providers.map((p) => ({
+                value: p.providerId,
+                label: p.enabled ? providerLabel(p) : `${providerLabel(p)}（${p.reason ?? ""}）`,
+                disabled: !p.enabled,
+                title: p.enabled ? providerLabel(p) : p.reason,
+              }))}
+              onChange={(v) => switchProvider(String(v))}
+            />
+          )}
+          {providers && providers.providers.length > 0 && (
+            <Button onClick={() => setTestOpen(true)}>测试连接</Button>
+          )}
           <SnapshotDatePicker value={selectedDate} onChange={pickDate} />
           <Button icon={<RefreshIcon />} onClick={backToToday}>
             今日对话
@@ -268,6 +384,74 @@ export default function AnalyzerPage() {
           </Button>
         </div>
       </Card>
+
+      <Dialog
+        header="测试模型连接"
+        visible={testOpen}
+        width={640}
+        footer={null}
+        onClose={() => setTestOpen(false)}
+      >
+        <div style={{ fontSize: 13, color: "var(--td-text-color-secondary)" }}>
+          对每个模型发送一次最小请求（含工具定义与流式输出，与智能分析的实际调用方式一致），收到首个响应即断开。每测试一次产生一次计费调用。
+        </div>
+        {providers?.source === "env" && (
+          <div style={{ fontSize: 13, color: "var(--td-text-color-secondary)", marginTop: 8 }}>
+            当前没有可用的模型条目，智能分析正在使用 .env 配置的模型。
+          </div>
+        )}
+        {providers?.source === "none" && (
+          <div style={{ fontSize: 13, color: "var(--td-text-color-secondary)", marginTop: 8 }}>
+            当前没有可用的模型条目，智能分析尚未配置模型。
+          </div>
+        )}
+        <div style={{ marginTop: 12 }}>
+          {providers?.providers.map((p) => (
+            <div
+              key={p.providerId}
+              style={{ padding: "8px 0", borderBottom: "1px solid var(--td-component-stroke)" }}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                  <span style={{ fontSize: 13 }}>{providerLabel(p)}</span>
+                  {p.providerId === providers?.effectiveProvider && (
+                    <Tag size="small" theme="primary">
+                      使用中
+                    </Tag>
+                  )}
+                  {!p.enabled && (
+                    <Tag size="small" theme="warning">
+                      {p.reason}
+                    </Tag>
+                  )}
+                </div>
+                <Button
+                  size="small"
+                  loading={testingId === p.providerId}
+                  disabled={!p.testable}
+                  title={p.testable ? undefined : "配置不完整或地址不合法，无法测试"}
+                  onClick={() => testProvider(p)}
+                >
+                  测试连接
+                </Button>
+              </div>
+              {testResults[p.providerId] && (
+                <div
+                  style={{
+                    fontSize: 12,
+                    marginTop: 4,
+                    color: testResults[p.providerId].ok
+                      ? "var(--td-success-color)"
+                      : "var(--td-error-color)",
+                  }}
+                >
+                  {testResults[p.providerId].message}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      </Dialog>
     </div>
   );
 }

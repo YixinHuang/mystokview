@@ -16,7 +16,7 @@
 |---|---|---|
 | 定位 | 自然语言查询与增删改持仓、实时行情 | 完整覆盖持仓管家能力 + 多维研究数据与个股诊断 |
 | 后端引擎 | `server/agent.ts`（`runHousekeeperTurn`） | `server/myagent.ts`（`runAnalyzerTurn`），与 `agent.ts` 零耦合 |
-| 上游依赖 | `@tencent-ai/agent-sdk`（拉起捆绑 CodeBuddy CLI） | 直连任意 OpenAI 兼容 `chat/completions`（`.env` 配 `LLM_API_URL` / `LLM_API_KEY` / `LLM_MODEL_ID`） |
+| 上游依赖 | `@tencent-ai/agent-sdk`（拉起捆绑 CodeBuddy CLI） | 直连任意 OpenAI 兼容 `chat/completions`（模型条目来自项目根 `provider_config.json`，`server/providers.ts` 读取；无可用条目时回退 `.env` 的 `LLM_API_URL` / `LLM_API_KEY` / `LLM_MODEL_ID`） |
 | 工具形态 | CLI 内置 `Bash` / `Read` 白名单，通过 `curl` 调本地 API | 自定义 Function Calling 工具 `http_request`，进程内直调本地 API |
 | 端点与费用护栏 | 系统提示词约束 + `allowedTools` 限制 | 代码级硬白名单（`parseApiTarget` + `validateApiEndpoint`），禁止调对话/批量/导出接口及 `force`/`code` 强刷 |
 | 事件与文本粒度 | 块级文本（事件间以 `\n\n` 拼接，避免表格粘连） | token 级流式增量（原样拼接，`textSep = ""`） |
@@ -181,11 +181,9 @@ CodeBuddy CLI 的凭据有两条获取路径（`README.md` 与 `AUTH_GUIDE_MESSA
 
 「智能分析」是独立于 CodeBuddy 的第二套自研 AI 引擎，不依赖 `@tencent-ai/agent-sdk`，也不 import `server/agent.ts`（`AgentStreamEvent` 类型在 `myagent.ts:23-28` 独立定义）。
 
-- **环境变量**（`myagent.ts:9-15`）：
-  - `PORT`：非数字守卫（回退 `3001`），决定 `API_BASE`；
-  - `LLM_API_URL`（兼容历史拼写 `LLM_API_ULR`）：通过 `completionsEndpoint()`（`myagent.ts:18-21`）同时兼容完整地址（`…/chat/completions`）与 base 地址（`…/v1`）；
-  - `LLM_API_KEY`、`LLM_MODEL_ID`：Bearer 鉴权与模型名称。
-- **缺省引导**（`myagent.ts:637-647`）：任一配置缺失时直接返回中文配置指引并结束，不发起网络请求。
+- **模型配置**：经 `server/providers.ts` 解析——`runAnalyzerTurn` 开头调 `resolveAnalyzerProvider()` 解析一次并固定用于整轮（整轮工具循环与报错文案都用这一条）。生效规则：项目根 `provider_config.json` 中 `selectedprovider` 指向的条目可用则用它，否则取 `providerOrder` 里第一个可用条目；一个可用条目都没有时回退 `.env` 的 `LLM_API_URL`（兼容历史拼写 `LLM_API_ULR`，经 `completionsEndpoint()` 同时兼容完整地址 `…/chat/completions` 与 base 地址 `…/v1`）/ `LLM_API_KEY` / `LLM_MODEL_ID`。每次请求重新读文件，改配置无需重启；文件解析失败不崩溃，`configError` 透出原因并回退 `.env`（若有）。另有 `PORT` 非数字守卫（回退 `3001`）决定 `API_BASE`。
+- **缺省引导与错误文案**：未配置任何模型（`provider_config.json` 无可用条目且 `.env` 三项不全）时由 `resolveAnalyzerProvider()` 返回中文配置指引，`runAnalyzerTurn` 直接 `yield` 错误事件并结束，不发起网络请求；上游非 2xx 的报错正文先经 `scrubSecret` 脱敏（先替换本次使用的 Key 再截断）才进 SSE，错误文案带模型名并指向 `provider_config.json` 对应条目的 `access.apiKey` / `api.baseUrl` / `ModelId`、修正后无需重启（`.env` 回退时仍提示重启后端）。
+- **测试连接**（`testProviderConnection`）：按智能分析的实际调用方式（流式 + 工具定义）向模型发一次最小请求，收到首个有效数据块即判定成功并立即断开；任何失败都转成中文结果不抛错（鉴权 / 404 / 429 / 5xx / 超时 / 网络错误分别给出提示）。**每测试一次产生一次计费调用**，接口侧同一模型 10 秒内只允许测一次。
 - **时区固定**（`myagent.ts:5-6, 231-233`）：导入 `server/tz.ts` 并用 `shanghaiDate()` 取北京时间当日，确保与 `/api/trade-calendar` 和数据库 `chatdate` 一致。
 
 ### 4.2 自研「模型 ↔ 工具」循环（`runAnalyzerTurn`，`myagent.ts:632-726`；`requestChat`，`myagent.ts:477-575`）

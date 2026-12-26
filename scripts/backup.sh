@@ -6,7 +6,7 @@
 #
 # 说明:
 #   - 仅排除 node_modules（任意层级），其余全部打包——包括 .git、data/（个人持仓库）、
-#     .env（密钥）等，备份包含敏感与个人信息，请妥善保管
+#     .env（密钥）、provider_config.json（各模型 Key）等，备份包含敏感与个人信息，请妥善保管
 #   - 同一天重复运行会覆盖当天的备份包
 #   - 有 sqlite3 时对运行中的库（portfolio.db 与 winddata.db）先做在线一致性快照（.backup），
 #     归档中的 data/ 只含自洽快照；无 sqlite3 则退回直接打包（服务写入中可能得到轻微不一致的库）

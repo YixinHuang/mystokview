@@ -21,7 +21,7 @@ mkdir -p "$STAGE"
 # 注意：bsdtar 的 --exclude 按路径分量匹配（./ 前缀无法锚定顶层），data/dist/release/
 # wind-mcp-doc 为顶层专有命名，勿在项目内新建嵌套同名目录，否则会被静默排除
 tar --exclude=node_modules --exclude=dist --exclude=data --exclude='*.tar' \
-    --exclude=.env --exclude='*.log' --exclude=.git \
+    --exclude=.env --exclude=provider_config.json --exclude='*.log' --exclude=.git \
     --exclude=release --exclude='.DS_Store' \
     --exclude=.workbuddy --exclude=.codebuddy \
     --exclude=wind-mcp-doc --exclude='coderevewreport*.md' \

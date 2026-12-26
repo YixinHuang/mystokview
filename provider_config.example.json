@@ -1,0 +1,61 @@
+{
+  "config": {
+    "providerOrder": [
+      "bigmodel-standard-api",
+      "deepseek",
+      "openrouter"
+    ],
+    "selectedprovider": "deepseek",
+    "providerList": [
+      {
+        "providerId": "bigmodel-standard-api",
+        "providerName": "BigModel API",
+        "enabled": true,
+        "config": {
+          "access": {
+            "type": "api-key",
+            "apiKey": "替换为你的 BigModel API Key"
+          },
+          "api": {
+            "type": "openai-chat-completions",
+            "baseUrl": "https://open.bigmodel.cn/api/paas/v4/"
+          },
+          "ModelId": "glm-4.7"
+        }
+      },
+      {
+        "providerId": "deepseek",
+        "providerName": "DeepSeek",
+        "enabled": true,
+        "config": {
+          "access": {
+            "type": "api-key",
+            "apiKey": "替换为你的 DeepSeek API Key"
+          },
+          "api": {
+            "type": "openai-chat-completions",
+            "baseUrl": "https://api.deepseek.com"
+          },
+          "ModelId": "deepseek-chat"
+        }
+      },
+      {
+        "providerId": "openrouter",
+        "providerName": "OpenRouter",
+        "enabled": false,
+        "supportsTools": false,
+        "config": {
+          "access": {
+            "type": "api-key",
+            "apiKey": "替换为你的 OpenRouter API Key"
+          },
+          "api": {
+            "type": "openai-chat-completions",
+            "baseUrl": "https://openrouter.ai/api/v1"
+          },
+          "ModelId": "替换为模型 ID"
+        }
+      }
+    ]
+  }
+}

@@ -79,9 +79,15 @@ fi
 # 4) .env（可选）
 if [ -f ".env" ]; then
   ok ".env 已存在"
-  info "可选配置项参考 .env.example：智能分析（LLM_API_URL / LLM_API_KEY / LLM_MODEL_ID）、Wind 研究数据（WIND_API_KEY_LIST 或 WIND_API_KEY / ~/.wind-aifinmarket/config，及 WIND_API_QPS）。"
+  info "可选配置项参考 .env.example：智能分析（项目根 provider_config.json 的模型条目，模板见 provider_config.example.json；LLM_API_URL / LLM_API_KEY / LLM_MODEL_ID 为回退配置）、Wind 研究数据（WIND_API_KEY_LIST 或 WIND_API_KEY / ~/.wind-aifinmarket/config，及 WIND_API_QPS）。"
 else
-  info "未检测到 .env（可选）：可复制 .env.example 后按需配置 PORT、CODEBUDDY_API_KEY（持仓管家）、LLM_API_URL / LLM_API_KEY / LLM_MODEL_ID（智能分析）、WIND_API_KEY_LIST / WIND_API_KEY / WIND_API_QPS（Wind 研究数据）。"
+  info "未检测到 .env（可选）：可复制 .env.example 后按需配置 PORT、CODEBUDDY_API_KEY（持仓管家）、智能分析（项目根 provider_config.json 的模型条目，模板见 provider_config.example.json；LLM_API_URL / LLM_API_KEY / LLM_MODEL_ID 为回退配置）、WIND_API_KEY_LIST / WIND_API_KEY / WIND_API_QPS（Wind 研究数据）。"
+fi
+
+if [ -f "provider_config.json" ]; then
+  ok "provider_config.json 已存在"
+else
+  info "未检测到 provider_config.json（可选）：可复制 provider_config.example.json 后填入各模型的 Key，供智能分析选择模型"
 fi
 
 echo "=========================================="

@@ -1,30 +1,30 @@
 // 智能分析 AI 引擎：直连 OpenAI 兼容的 chat/completions 接口，自研「模型 ↔ 工具」循环。
 // 完全独立于 CodeBuddy CLI、@tencent-ai/agent-sdk，也不引用持仓管家 agent.ts（事件类型本地定义）。
 // 功能上覆盖持仓管家的全部能力（持仓查改增删 + 行情），并叠加多维研究数据分析。
-// 配置来自 .env：LLM_API_URL / LLM_API_KEY / LLM_MODEL_ID
+// 配置来自项目根 provider_config.json（见 providers.ts），文件不可用时回退 .env 的 LLM_API_URL / LLM_API_KEY / LLM_MODEL_ID
 import "./tz.js";
 import { shanghaiDate } from "./tz.js";
+import { resolveAnalyzerProvider, type AnalyzerProvider } from "./providers.js";
 
 // 与 index.ts 的监听端口语义保持一致（PORT 可经 .env 覆盖，非数字时回退 3001）
 const portRaw = Number(process.env.PORT || 3001);
 const API_BASE = `http://localhost:${Number.isFinite(portRaw) && portRaw > 0 ? portRaw : 3001}`;
-
-// 兼容历史拼写 LLM_API_ULR
-const LLM_API_URL = process.env.LLM_API_URL || process.env.LLM_API_ULR || "";
-const LLM_API_KEY = process.env.LLM_API_KEY || "";
-const LLM_MODEL_ID = process.env.LLM_MODEL_ID || "";
-
-// 接口地址兼容完整端点（…/chat/completions）与 base 地址（…/v1）两种写法
-function completionsEndpoint(): string {
-  if (/chat\/completions\/?$/.test(LLM_API_URL)) return LLM_API_URL;
-  return `${LLM_API_URL.replace(/\/+$/, "")}/chat/completions`;
-}
 
 export interface AgentStreamEvent {
   type: "text" | "tool" | "done" | "error";
   text?: string;
   toolName?: string;
   error?: string;
+}
+
+/** 「测试连接」的结果：ok 为 false 时 message 是给用户看的中文原因 */
+export interface ProviderTestResult { ok: boolean; latencyMs: number; message: string }
+const PROVIDER_TEST_TIMEOUT_MS = 20_000;
+
+/** 上游报错正文可能回显请求里的 Key，落库与展示前替换掉；先脱敏再截断，避免 Key 被截成半截漏出 */
+function scrubSecret(text: string, secret: string): string {
+  const withoutSecret = secret ? text.split(secret).join("***") : text;
+  return withoutSecret.replace(/sk-[A-Za-z0-9_-]{16,}/g, "sk-***");
 }
 
 export const ANALYZER_SYSTEM_PROMPT = `你是「智能分析」，内嵌在 MyStokView 持仓管理应用里的 AI 助手：既能帮用户管理 A 股/ETF 持仓（查询/新增/修改/删除），也能基于真实持仓与市场研究数据做多维度客观分析。
@@ -483,20 +483,21 @@ export function enforceToolContextBudget(
 async function* requestChat(
   messages: unknown[],
   withTools: boolean,
+  provider: AnalyzerProvider,
   signal?: AbortSignal
 ): AsyncGenerator<AgentStreamEvent, ChatRoundResult> {
   if (signal?.aborted) return { text: "", toolCalls: [] };
   const { signal: reqSignal, clear } = withAbortTimeout(180_000, signal);
   let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   try {
-    const resp = await fetch(completionsEndpoint(), {
+    const resp = await fetch(provider.endpoint, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${LLM_API_KEY}`,
+        Authorization: `Bearer ${provider.apiKey}`,
       },
       body: JSON.stringify({
-        model: LLM_MODEL_ID,
+        model: provider.modelId,
         messages,
         stream: true,
         ...(withTools ? { tools: [HTTP_REQUEST_TOOL] } : {}),
@@ -504,7 +505,7 @@ async function* requestChat(
       signal: reqSignal,
     });
     if (!resp.ok) {
-      throw new LLMHttpError(resp.status, (await resp.text()).slice(0, 300));
+      throw new LLMHttpError(resp.status, scrubSecret(await resp.text(), provider.apiKey).slice(0, 300));
     }
 
     // 兼容个别不支持流式、无视 stream 参数直接回 JSON 的服务
@@ -640,17 +641,13 @@ export async function* runAnalyzerTurn(
   history: Array<{ role: string; content: string }>,
   signal?: AbortSignal
 ): AsyncGenerator<AgentStreamEvent> {
-  if (!LLM_API_URL || !LLM_API_KEY || !LLM_MODEL_ID) {
-    yield {
-      type: "error",
-      error:
-        "智能分析的 AI 引擎尚未配置。请在项目根目录 .env 中配置后重启后端：\n" +
-        "LLM_API_URL=OpenAI 兼容的 chat/completions 接口地址\n" +
-        "LLM_API_KEY=接口密钥\n" +
-        "LLM_MODEL_ID=模型 ID（如 glm-4.7 / deepseek-chat）",
-    };
+  const resolved = resolveAnalyzerProvider();
+  if ("error" in resolved) {
+    yield { type: "error", error: resolved.error };
     return;
   }
+  // 一轮对话固定使用同一个 provider，不中途重新解析配置
+  const provider = resolved.provider;
   if (signal?.aborted) return;
 
   // 个股分析的取数日期口径：当日为 A 股交易日取当日，否则取最近一个交易日
@@ -670,7 +667,7 @@ export async function* runAnalyzerTurn(
       // 每轮发往模型前确保全部工具结果累计不超过上下文预算
       enforceToolContextBudget(messages, TOOL_CONTEXT_MAX_CHARS, 0);
       // 达到轮次上限后不再提供工具，强制模型基于已有信息收尾
-      const { text, toolCalls } = yield* requestChat(messages, round < MAX_TOOL_ROUNDS, signal);
+      const { text, toolCalls } = yield* requestChat(messages, round < MAX_TOOL_ROUNDS, provider, signal);
       if (signal?.aborted) return;
       if (toolCalls.length === 0) {
         yield { type: "done" };
@@ -712,21 +709,133 @@ export async function* runAnalyzerTurn(
     // 客户端主动断开：静默退出，不误报成 LLM 超时也不污染会话历史
     if (signal?.aborted) return;
     const msg = String(e?.message ?? e);
+    // fetch 的网络错误只有一句 fetch failed，带上底层错误码才看得出是地址写错还是连不上
+    const causeSuffix = (e as any)?.cause?.code ? `（${(e as any).cause.code}）` : "";
+    const isFile = provider.source === "file";
+    const name = isFile ? `模型「${provider.providerName}」` : "来自 .env 的模型";
     if (e instanceof LLMHttpError && (e.status === 401 || e.status === 403)) {
       yield {
         type: "error",
-        error: "LLM 接口鉴权失败（HTTP 401/403）。请检查 .env 中 LLM_API_KEY 是否正确，修正后重启后端服务。",
+        error: isFile
+          ? `${name}鉴权失败（HTTP ${e.status}）。请检查 provider_config.json 中该条目的 access.apiKey，修正后直接重试，无需重启；也可在页面右上角切换其它模型。`
+          : "LLM 接口鉴权失败（HTTP 401/403）。请检查 .env 中 LLM_API_KEY 是否正确，修正后重启后端服务。",
       };
     } else if (e instanceof LLMHttpError && e.status === 404) {
       yield {
         type: "error",
-        error:
-          "LLM 接口地址不存在（HTTP 404）。请检查 .env 中 LLM_API_URL（完整 chat/completions 地址或以 /v1 结尾的 base 地址均可），修正后重启后端服务。",
+        error: isFile
+          ? `${name}接口地址不存在（HTTP 404）。请检查 provider_config.json 中该条目的 api.baseUrl（完整 chat/completions 地址或以 /v1 结尾的 base 地址均可）与 ModelId，修正后直接重试，无需重启。`
+          : "LLM 接口地址不存在（HTTP 404）。请检查 .env 中 LLM_API_URL（完整 chat/completions 地址或以 /v1 结尾的 base 地址均可），修正后重启后端服务。",
       };
     } else if (/timed?\s?out|aborted/i.test(msg) && !(e instanceof LLMHttpError)) {
-      yield { type: "error", error: "LLM 接口响应超时，请稍后重试，或检查 LLM_API_URL / LLM_MODEL_ID 是否可用。" };
+      yield {
+        type: "error",
+        error: isFile
+          ? `${name}响应超时，请稍后重试，或在页面右上角切换其它模型。`
+          : "LLM 接口响应超时，请稍后重试，或检查 LLM_API_URL / LLM_MODEL_ID 是否可用。",
+      };
     } else {
-      yield { type: "error", error: `智能分析引擎调用失败：${msg}` };
+      yield {
+        type: "error",
+        error: isFile ? `智能分析引擎调用失败（${name}）：${msg}${causeSuffix}` : `智能分析引擎调用失败：${msg}${causeSuffix}`,
+      };
+    }
+  }
+}
+
+/** 「测试连接」：按智能分析的实际调用方式（流式 + 工具定义）向模型发一次最小请求，
+ *  收到首个有效数据块即判定成功并立即断开，把计费压到最低；任何失败都转成结果，不抛错 */
+export async function testProviderConnection(provider: AnalyzerProvider): Promise<ProviderTestResult> {
+  const startedAt = Date.now();
+  const { signal, clear } = withAbortTimeout(PROVIDER_TEST_TIMEOUT_MS);
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  try {
+    const resp = await fetch(provider.endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${provider.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: provider.modelId,
+        messages: [{ role: "user", content: "请只回复：OK" }],
+        stream: true,
+        tools: [HTTP_REQUEST_TOOL],
+      }),
+      signal,
+    });
+    if (!resp.ok) {
+      const body = scrubSecret(await resp.text(), provider.apiKey).slice(0, 200);
+      let hint = "";
+      if (resp.status === 401 || resp.status === 403) hint = "。鉴权失败，请检查该条目的 access.apiKey";
+      else if (resp.status === 404) hint = "。接口地址或模型不存在，请检查 api.baseUrl 与 ModelId";
+      else if (resp.status === 429) hint = "。被限流或额度不足";
+      else if (resp.status >= 500) hint = "。模型服务端错误，可稍后重试";
+      else if (resp.status === 400) hint = "。请求被拒绝，常见原因是该模型不支持工具调用或流式输出";
+      return { ok: false, latencyMs: Date.now() - startedAt, message: `HTTP ${resp.status}：${body}${hint}` };
+    }
+
+    // 兼容个别不支持流式、无视 stream 参数直接回 JSON 的服务
+    if ((resp.headers.get("content-type") ?? "").includes("application/json")) {
+      const text = await resp.text();
+      const latencyMs = Date.now() - startedAt;
+      let data: any;
+      try {
+        data = JSON.parse(text);
+      } catch {
+        return { ok: false, latencyMs, message: "响应格式异常：未收到有效的 chat/completions 数据" };
+      }
+      if (data && typeof data === "object" && data.error) {
+        const errText = typeof data.error === "string" ? data.error : JSON.stringify(data.error);
+        return { ok: false, latencyMs, message: `接口返回错误：${scrubSecret(errText.slice(0, 200), provider.apiKey)}` };
+      }
+      return { ok: true, latencyMs, message: `连接成功（${latencyMs} ms，非流式响应）` };
+    }
+
+    if (!resp.body) {
+      return { ok: false, latencyMs: Date.now() - startedAt, message: "响应格式异常：未收到有效的 chat/completions 数据" };
+    }
+    reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let idx: number;
+      while ((idx = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line.startsWith("data:")) continue;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === "[DONE]") continue;
+        let chunk: any;
+        try {
+          chunk = JSON.parse(payload);
+        } catch {
+          continue;
+        }
+        if (!chunk || typeof chunk !== "object") continue;
+        const latencyMs = Date.now() - startedAt;
+        if (chunk.error) {
+          const errText = typeof chunk.error === "string" ? chunk.error : JSON.stringify(chunk.error);
+          return { ok: false, latencyMs, message: `接口返回错误：${scrubSecret(errText.slice(0, 200), provider.apiKey)}` };
+        }
+        return { ok: true, latencyMs, message: `连接成功（首字节 ${latencyMs} ms）` };
+      }
+    }
+    return { ok: false, latencyMs: Date.now() - startedAt, message: "响应格式异常：未收到有效的 chat/completions 数据" };
+  } catch (e: any) {
+    const latencyMs = Date.now() - startedAt;
+    if (signal.aborted || e?.name === "TimeoutError" || e?.name === "AbortError") {
+      return { ok: false, latencyMs, message: "连接超时（20 秒无响应），请检查 api.baseUrl 与网络" };
+    }
+    const code = e?.cause?.code ?? e?.message ?? String(e);
+    return { ok: false, latencyMs, message: `无法连接：${code}，请检查 api.baseUrl 与网络` };
+  } finally {
+    clear();
+    if (reader) {
+      reader.cancel().catch(() => {});
     }
   }
 }
