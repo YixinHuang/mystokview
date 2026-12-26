@@ -51,6 +51,9 @@ echo "-- systemd 服务状态（应为 active）--"
 docker exec "$CNAME" systemctl is-active mystokview || true
 echo "-- HTTP 探测（应返回 200）--"
 docker exec "$CNAME" curl -fsS "http://localhost:$APP_PORT/" -o /dev/null && echo "HTTP 200 OK" || echo "HTTP 探测失败"
+echo "-- 命令行 mystokview（应输出版本号；doctor 在 systemd 托管下走 systemctl 分支）--"
+docker exec "$CNAME" mystokview --version || echo "CLI 探测失败"
+docker exec "$CNAME" mystokview status || true
 echo "-- 服务最近日志 --"
 docker exec "$CNAME" journalctl -u mystokview --no-pager -n 30 || true
 

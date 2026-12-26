@@ -1,0 +1,302 @@
+/** 快照页命令：六个 westock 研究数据页 + Wind 研究数据（多类别）。
+ * 只做参数校验、调 /api/* 快照路由并复用 lib/snapshotView 的通用展示，不写业务逻辑 */
+import type { CliContext, CommandSpec, OptionSpec, ParsedCommand, PositionalSpec } from "../types.js";
+import { callApi } from "../lib/api.js";
+import { UsageError } from "../lib/errors.js";
+import { bold, info, outLine, printJson } from "../lib/output.js";
+import { resolveHolding } from "../lib/resolve.js";
+import {
+  assertDate,
+  printSnapshotItems,
+  printSnapshotMeta,
+  snapshotExitCode,
+  type SnapshotPayload,
+  type SnapshotView,
+} from "../lib/snapshotView.js";
+
+type SnapshotResponse = SnapshotPayload & { summary?: Record<string, number> | null };
+
+const GROUP = "研究数据";
+
+interface SnapshotFlags {
+  date: string | undefined;
+  codeInput: string | undefined;
+  refresh: boolean;
+}
+
+/** --date / --code / --refresh 的互斥校验（--detail 另在各命令内校验） */
+function readFlags(values: Record<string, any>): SnapshotFlags {
+  const date = assertDate(values.date);
+  const codeInput = typeof values.code === "string" ? values.code.trim() : undefined;
+  const refresh = values.refresh === true;
+  if (date && codeInput !== undefined) throw new UsageError("--date 与 --code 不能同时使用");
+  if (date && refresh) {
+    throw new UsageError("--date 与 --refresh 不能同时使用", "--date 只读该日快照，要看实时数据请去掉 --date");
+  }
+  if (codeInput !== undefined && refresh) throw new UsageError("--code 与 --refresh 不能同时使用");
+  return { date, codeInput, refresh };
+}
+
+function summaryLine(p: SnapshotResponse, build: (s: Record<string, number>) => string): string | null {
+  return p.summary ? build(p.summary) : null;
+}
+
+const ratingSummary = (p: SnapshotResponse): string | null =>
+  summaryLine(
+    p,
+    (s) => `汇总评级：看多 ${s.bull ?? 0} 只   中性 ${s.neutral ?? 0} 只   看空 ${s.bear ?? 0} 只（共 ${s.total ?? 0} 只）`
+  );
+
+const fundFlowSummary = (p: SnapshotResponse): string | null =>
+  summaryLine(p, (s) => `资金流向汇总：流入 ${s.inflow ?? 0} 只   流出 ${s.outflow ?? 0} 只（共 ${s.total ?? 0} 只）`);
+
+interface RunSnapshotArgs {
+  ctx: CliContext;
+  flags: SnapshotFlags;
+  path: string;
+  view: SnapshotView;
+  summary?: (p: SnapshotResponse) => string | null;
+}
+
+async function runSnapshot({ ctx, flags, path, view, summary }: RunSnapshotArgs): Promise<number> {
+  const code = flags.codeInput !== undefined ? (await resolveHolding(ctx, flags.codeInput)).code : undefined;
+  const requested = flags.refresh || code !== undefined;
+  if (view.kind === "westock") {
+    if (requested) info("正在实时抓取，请稍候…");
+  } else if (!flags.date) {
+    // Wind 页在没有 --date 时即使未传 --refresh / --code 也可能因库内无数据而实时抓取
+    info(
+      requested
+        ? "正在实时抓取（调用万得 MCP、消耗积分），受 QPS 限流可能需要一两分钟…"
+        : "正在读取，库内无数据时将实时抓取（调用万得 MCP）…"
+    );
+  }
+  const payload = await callApi<SnapshotResponse>(ctx, "GET", path, {
+    query: { date: flags.date, code, force: flags.refresh ? "1" : undefined },
+    timeoutMs: null,
+  });
+  const fetched = view.kind === "wind" ? requested || payload.fromDb === false : requested;
+  if (ctx.json) {
+    printJson(payload);
+    return snapshotExitCode(payload, fetched);
+  }
+  printSnapshotMeta(payload, view);
+  // 未配置 Key 的响应没有可展示的数据：只给提示，不逐条打印「无数据」
+  if (payload.configMissing) return snapshotExitCode(payload, fetched);
+  const line = summary ? summary(payload) : null;
+  if (line) outLine(line);
+  printSnapshotItems(payload, view);
+  return snapshotExitCode(payload, fetched);
+}
+
+interface DetailDef {
+  path: string;
+  optionDesc: string;
+  render: (detail: any) => void;
+}
+
+interface WestockPageDef {
+  name: string;
+  summary: string;
+  path: string;
+  view: SnapshotView;
+  summaryLine?: (p: SnapshotResponse) => string | null;
+  detail?: DetailDef;
+  /** 服务端路由支持 ?code= 单只刷新（westock 页里仅资金流向） */
+  singleRefresh?: boolean;
+}
+
+const DATE_OPTION: OptionSpec = { name: "date", type: "string", desc: "读该日的本地快照（不联网）" };
+const CODE_OPTION: OptionSpec = { name: "code", type: "string", desc: "只实时抓取这一只并合并落库（证券代码或持仓名称）" };
+
+function westockCommand(def: WestockPageDef): CommandSpec {
+  // --code 只在服务端路由读取 ?code= 的页面提供：其余 westock 路由会忽略该参数并走普通加载路径
+  //（可能变成全量实时抓取），不能让用户以为只刷了一只
+  const options: OptionSpec[] = [DATE_OPTION];
+  if (def.singleRefresh) options.push(CODE_OPTION);
+  options.push({ name: "refresh", type: "boolean", desc: "强制实时抓取全部持仓并落库" });
+  if (def.detail) options.push({ name: "detail", type: "string", desc: def.detail.optionDesc });
+  return {
+    name: def.name,
+    group: GROUP,
+    summary: def.summary,
+    options,
+    run: async (cmd: ParsedCommand, ctx: CliContext) => {
+      const flags = readFlags(cmd.values);
+      const detail = def.detail;
+      const detailId = cmd.values.detail === undefined ? undefined : String(cmd.values.detail).trim();
+      if (detail && detailId !== undefined) {
+        if (flags.date || flags.codeInput !== undefined || flags.refresh) {
+          throw new UsageError("--detail 不能与 --date / --code / --refresh 同时使用");
+        }
+        if (!detailId) throw new UsageError("--detail 需要提供 ID");
+        const payload = await callApi(ctx, "GET", detail.path, { query: { id: detailId } });
+        if (ctx.json) {
+          printJson(payload);
+          return 0;
+        }
+        detail.render(payload);
+        return 0;
+      }
+      return runSnapshot({ ctx, flags, path: def.path, view: def.view, summary: def.summaryLine });
+    },
+  };
+}
+
+export const newsCmd: CommandSpec = westockCommand({
+  name: "news",
+  summary: "我的新闻：每只持仓的最新一条新闻",
+  path: "/api/news",
+  view: { label: "我的新闻", kind: "westock", data: (item) => item.news },
+  detail: {
+    path: "/api/news/detail",
+    optionDesc: "查看新闻正文，ID 见 news 输出里的 id 字段",
+    render: (d) => {
+      outLine(bold(d.title ?? ""));
+      outLine(`时间 ${d.time ?? ""}   来源 ${d.src ?? ""}`);
+      outLine();
+      outLine(d.content ?? "");
+    },
+  },
+});
+
+export const technicalCmd: CommandSpec = westockCommand({
+  name: "technical",
+  summary: "技术分析：技术指标 + 筹码 + 汇总评级",
+  path: "/api/technical",
+  view: {
+    label: "技术分析",
+    kind: "westock",
+    data: (item) => ({ tech: item.tech, chip: item.chip, summary: item.summary }),
+  },
+  summaryLine: ratingSummary,
+});
+
+export const consensusCmd: CommandSpec = westockCommand({
+  name: "consensus",
+  summary: "一致预期：盈利预测 + 机构评级 + 股票评分",
+  path: "/api/consensus",
+  view: {
+    label: "一致预期",
+    kind: "westock",
+    data: (item) => ({
+      price: item.price,
+      consensus: item.consensus,
+      rating: item.rating,
+      score: item.score,
+      summary: item.summary,
+    }),
+  },
+  summaryLine: ratingSummary,
+});
+
+export const reportsCmd: CommandSpec = westockCommand({
+  name: "reports",
+  summary: "我的研报：每只持仓的近期研报列表",
+  path: "/api/reports",
+  view: { label: "我的研报", kind: "westock", data: (item) => item.reports },
+  detail: {
+    path: "/api/reports/detail",
+    optionDesc: "查看研报正文，ID 见 reports 输出里的 id 字段",
+    render: (d) => {
+      outLine(bold(d.title ?? ""));
+      outLine(`机构 ${d.org ?? ""}   日期 ${d.date ?? ""} ${d.publish_time ?? ""}`);
+      outLine();
+      outLine(d.content ?? "");
+    },
+  },
+});
+
+export const fundflowCmd: CommandSpec = westockCommand({
+  name: "fundflow",
+  summary: "资金流向：主力资金 + 融资融券 + 北向/卖空/南下持仓",
+  path: "/api/fund-flow",
+  singleRefresh: true,
+  view: {
+    label: "资金流向",
+    kind: "westock",
+    data: (item) => ({
+      flow: item.flow,
+      margin: item.margin,
+      north: item.north,
+      short: item.short,
+      south: item.south,
+      summary: item.summary,
+    }),
+  },
+  summaryLine: fundFlowSummary,
+});
+
+export const blockCmd: CommandSpec = westockCommand({
+  name: "block",
+  summary: "大宗交易与融资融券",
+  path: "/api/block-margin",
+  view: {
+    label: "大宗交易",
+    kind: "westock",
+    data: (item) => ({ block: item.block, margin: item.margin, summary: item.summary }),
+  },
+  summaryLine: ratingSummary,
+});
+
+interface WindCategory {
+  key: string;
+  label: string;
+  path: string;
+  data: (item: any) => unknown;
+}
+
+const WIND_CATEGORIES: WindCategory[] = [
+  {
+    key: "news",
+    label: "Wind新闻",
+    path: "/api/wind-news",
+    data: (item) => ({ news: item.news, announcements: item.announcements }),
+  },
+  { key: "consensus", label: "Wind一致预期", path: "/api/wind-consensus", data: (item) => item.consensus },
+  { key: "valuation", label: "Wind估值", path: "/api/wind-valuation", data: (item) => item.data },
+  { key: "profile", label: "Wind公司画像", path: "/api/wind-profile", data: (item) => item.data },
+  { key: "risk", label: "Wind风险指标", path: "/api/wind-risk", data: (item) => item.tables },
+  { key: "events", label: "Wind事件", path: "/api/wind-events", data: (item) => item.tables },
+  { key: "moneyflow", label: "Wind资金流向", path: "/api/wind-moneyflow", data: (item) => item.moneyflow },
+  { key: "updates", label: "Wind公司动态", path: "/api/wind-updates", data: (item) => item.data },
+  { key: "technical", label: "Wind技术分析", path: "/api/wind-technical", data: (item) => item.data },
+];
+
+const WIND_OPTIONS: OptionSpec[] = [
+  { name: "date", type: "string", desc: "读该日的本地快照（不联网）" },
+  { name: "code", type: "string", desc: "只实时抓取这一只并合并落库（证券代码或持仓名称）" },
+  { name: "refresh", type: "boolean", desc: "实时抓取全部持仓并落库（调用万得 MCP，消耗积分）" },
+];
+
+const WIND_POSITIONAL: PositionalSpec = {
+  name: "类别",
+  required: true,
+  desc: "数据类别：news 新闻 / consensus 一致预期 / valuation 估值 / profile 公司画像 / risk 风险指标 / events 事件 / moneyflow 资金流向 / updates 公司动态 / technical 技术分析",
+};
+
+export const windCmd: CommandSpec = {
+  name: "wind",
+  group: GROUP,
+  summary: "万得研究数据（调用万得 MCP；刷新消耗积分）",
+  usage: "<类别> [选项]",
+  positionals: [WIND_POSITIONAL],
+  options: WIND_OPTIONS,
+  run: async (cmd, ctx) => {
+    const category = (cmd.positionals[0] ?? "").trim();
+    const def = WIND_CATEGORIES.find((c) => c.key === category);
+    if (!def) {
+      throw new UsageError(
+        `未知类别：${category || "（空）"}`,
+        `可选类别：${WIND_CATEGORIES.map((c) => c.key).join("、")}`
+      );
+    }
+    const flags = readFlags(cmd.values);
+    return runSnapshot({
+      ctx,
+      flags,
+      path: def.path,
+      view: { label: def.label, kind: "wind", data: def.data },
+    });
+  },
+};

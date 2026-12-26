@@ -27,6 +27,7 @@
 | 数据库 | better-sqlite3（本地文件 `data/portfolio.db` 持仓主库与通用快照 + `data/winddata.db` Wind 研究快照与交易日表 `trandate`，均 WAL 模式） |
 | AI | `@tencent-ai/agent-sdk`（内置 CodeBuddy CLI，「持仓管家」）+ OpenAI 兼容 `chat/completions` 自研工具循环（`server/myagent.ts`，「智能分析」） |
 | 数据源 | 外部 CLI `westock`（行情与免费研究数据，需单独安装并扫码授权）+ 万得 MCP（HTTP/SSE JSON-RPC 2.0，Wind 研究数据） |
+| 命令行 | TypeScript（经 tsx 运行，零新增依赖），调用本服务的 REST API |
 
 ---
 
@@ -190,6 +191,71 @@ npx codebuddy login     # 浏览器登录（推荐）
 
 ---
 
+## 命令行（CLI）
+
+项目自带命令行工具 `mystokview`，在终端里管理持仓、查看行情与研究数据、跑批量处理、与两个 AI 助手对话。它是现有后端的「瘦客户端」——每个命令只做三件事：解析参数、调用本服务的 `/api/*` 接口、把结果排版输出；业务逻辑与网页完全同源，限流、万得 Key 池、批量任务锁、快照库仍只在服务进程里。不新增任何 npm 依赖。
+
+### 启动方式
+
+- 开发目录下：`npx mystokview --help`（或 `npm run cli -- --help`）
+- 用 `install.sh` 安装后：`mystokview` 已在 PATH 里（见「发行版安装包」）
+
+服务未运行时，命令会自动在后台拉起服务（macOS 上是脱离终端的后台进程，日志写安装目录下的 `mystokview.log`；Linux 上服务由 systemd 托管时改走 `systemctl`，没有权限时提示 `sudo systemctl start mystokview`）。用 `--no-autostart` 关闭自动拉起；`status` 与 `stop` 本身不会触发拉起。
+
+### 命令清单
+
+| 分组 | 命令 | 说明 |
+|---|---|---|
+| 服务 | `status` / `start` / `stop` / `restart` | 服务生命周期；`start -f`（`--foreground`）前台运行，等价 `npm start`；`status` 在服务未运行时退出码为 3 |
+| 服务 | `doctor` | 环境体检：Node 版本、依赖、服务、westock 授权，以及智能分析（LLM）/ 万得 / 持仓管家的配置项是否就绪；只显示配置项有无，不显示值 |
+| 持仓 | `holdings`（别名 `ls`） | 持仓明细表与概览（总市值、浮动盈亏、权重），格式同页面 |
+| 持仓 | `add <代码\|名称> -q <数量> -c <成本价> [--date YYYY-MM-DD] [--name 名称]` | 新增持仓；只写名称时由服务端自动搜索证券代码 |
+| 持仓 | `update <代码\|名称> [-q 数量] [-c 成本价]` | 修改数量 / 成本价，逐项打印「原值 → 新值」 |
+| 持仓 | `remove <代码\|名称> [-y]`（别名 `rm`） | 删除持仓；默认二次确认，非交互环境（管道 / 脚本）必须加 `-y` |
+| 持仓 | `export holdings` | 导出持仓明细到 `data/持仓数据<日期>.MD`（同页面「导出持仓」） |
+| 行情 | `quote <证券>...` | 实时行情，可一次多只；写名称会先解析成代码 |
+| 行情 | `search <关键词>` | 按代码或名称搜索证券代码 |
+| 行情 | `auth [--open]` | 查看 westock 授权状态；未授权时给出授权链接并退出码 4，`--open` 用系统浏览器打开 |
+| 研究数据 | `news` / `technical` / `consensus` / `reports` / `fundflow` / `block` | 六个 westock 快照页（我的新闻 / 技术分析 / 一致预期 / 我的研报 / 资金流向 / 大宗交易）。加载规则与网页相同：不带参数按交易日规则读库（库内没有可读的快照时才实时抓取）；`--refresh` 强制实时抓取并落库；`--date YYYY-MM-DD` 只读该日快照、不联网。`news --detail <ID>`、`reports --detail <ID>` 查看正文 |
+| 研究数据 | （同上）`fundflow --code <证券>` | 单只刷新；只有资金流向与九个 Wind 页面提供 `--code`（其余五个 westock 页面的服务端接口不支持单只刷新，故不提供该选项） |
+| 研究数据 | `wind <类别>` | 九个万得页面：news（Wind新闻）/ consensus（一致预期）/ valuation（估值）/ profile（公司画像）/ risk（风险指标）/ events（事件）/ moneyflow（资金流向）/ updates（公司动态）/ technical（技术分析）；同样支持 `--date` / `--refresh` / `--code`，实时抓取会调用万得 MCP、消耗积分 |
+| 研究数据 | `calendar` | 今日是否 A 股交易日与最近一个交易日 |
+| 研究数据 | `stock <代码\|名称> [--date 日期] [--export]` | 个股分析汇总（只读本地库，不联网）；输出与导出文件内容一致，`--export` 同时写入 `data/md/<名称><日期>.MD` |
+| 批量 | `batch <free\|windtech\|windbasic>` | 同「批量处理」页的三个按钮：启动后台任务并轮询到结束，打印进度、结果表与明细；Ctrl-C 只停止等待，任务仍在服务端继续 |
+| 批量 | `batch status` | 查看最近一次各类别的结果与当前是否有任务在执行 |
+| AI 助手 | `ask <问题...>` | 智能分析，流式输出；`--no-stream` 等完整回复后一次性输出（回复里的表格排成对齐的文本表格），`--json` 输出 `{ sessionId, text, tools }` |
+| AI 助手 | `chat <消息...>` | 持仓管家（CodeBuddy 引擎），流式输出；选项同 `ask` |
+| AI 助手 | `history [--analyzer] [--date 日期]` | 回看对话历史：缺省为持仓管家，`--analyzer` 看智能分析（可按 `--date` 回看某日）；`ask` / `chat` 缺省与网页共用会话（智能分析 `analyzer`、管家 `default`），网页历史里能看到 CLI 的对话，`--session <ID>` 可另开会话 |
+
+### 通用选项
+
+每个命令都接受，写在命令前后均可：
+
+- `--json`：按接口响应原样输出 JSON。数据一律写 stdout、提示与警告一律写 stderr，可直接接 `jq`（如 `mystokview holdings --json | jq .summary`）
+- `--url <地址>`：指向另一个服务实例（如内网另一台机器上的 `http://192.168.1.10:3001`）；缺省 `http://127.0.0.1:<项目根 .env 的 PORT，默认 3001>`。`/api/*` 无鉴权，只应指向可信内网中的实例
+- `--no-color`：关闭着色；非终端输出（管道 / 重定向）与设置 `NO_COLOR` 时自动关闭。涨红跌绿、权重分档色与页面一致
+- `--no-autostart`：服务未运行时不自动拉起，直接报错（退出码 3）
+
+### 退出码
+
+| 退出码 | 含义 |
+|---|---|
+| `0` | 成功 |
+| `1` | 业务失败（接口报错、批量处理部分完成或失败、AI 返回错误事件） |
+| `2` | 参数错误 |
+| `3` | 服务不可达 |
+| `4` | westock 未授权 |
+| `130` | 用户中断（Ctrl-C） |
+
+### 使用约定
+
+- 行情来自本地缓存时（westock 未授权或查询失败），命令会在 stderr 明确提示「非实时」，不会把缓存行情当成实时数据展示。
+- 研究数据页不带参数时按交易日规则读库，库内没有可读的快照（如交易日尚未刷新）时才实时抓取；`--refresh` / `--code` 一定实时抓取（Wind 页面消耗积分）；`--date` 只读该日快照、不联网。
+- 命令行接受证券代码或持仓名称；名称匹配到多只时会列出候选并要求改用代码。
+- `--help` 可加在任何命令后查看用法；`mystokview --help` 列出全部命令。
+
+---
+
 ## 项目结构
 
 ```
@@ -200,7 +266,7 @@ mystokview/
 │   ├── docker-test.sh       systemd / 容器环境冒烟测试脚本
 │   └── make-release.sh      打包发行版安装包（release/mystokview-<version>.tar.gz）
 ├── server/
-│   ├── index.ts             Express 全部 REST 路由 + 盈亏/权重计算 + SSE 对话端点
+│   ├── index.ts             Express 全部 REST 路由 + 盈亏/权重计算 + SSE 对话端点 + `/api/health` 探活
 │   ├── tz.ts                固定进程与业务日期时区为北京时间（Asia/Shanghai）
 │   ├── db.ts                双库建表（portfolio.db / winddata.db）、种子数据、持仓/行情/对话/快照/交易日仓库
 │   ├── market.ts            调用 westock CLI，解析行情与研究数据，未授权回退缓存
@@ -210,8 +276,23 @@ mystokview/
 │   ├── batch.ts             批量处理的后台任务、进程内调用路由与结果判定
 │   ├── agent.ts             持仓管家（CodeBuddy Agent SDK 封装、系统提示词、SSE 事件流）
 │   ├── myagent.ts           智能分析（OpenAI 兼容流式对话 + 工具循环与端点白名单）
-│   ├── stockAnalysisMd.ts   个股分析汇总结果转 Markdown 纯函数
+│   ├── stockAnalysisMd.ts   个股分析汇总结果转 Markdown 纯函数（块级渲染函数 `markdownBlock` 供 CLI 复用）
 │   └── holdingsMd.ts        持仓明细转 Markdown 纯函数
+├── cli/
+│   ├── bin.mjs              mystokview 命令入口（经项目自带的 tsx 加载 TS 源码）
+│   ├── index.ts             解析参数、分发命令、统一错误处理与退出码
+│   ├── types.ts             命令规格（CommandSpec）与运行上下文类型
+│   ├── lib/
+│   │   ├── api.ts           HTTP 封装：超时、错误归一化、服务未运行自动拉起后重试
+│   │   ├── daemon.ts        服务探活 / 后台拉起 / 停止（systemd 或脱离终端的子进程）
+│   │   ├── config.ts        项目根、端口（.env 的 PORT）、服务地址
+│   │   ├── output.ts        表格对齐（中文宽度）、涨红跌绿等着色、stdout / stderr 分工
+│   │   ├── render.ts        Markdown → 终端（复用 stockAnalysisMd 的块级渲染）
+│   │   ├── snapshotView.ts  15 个研究数据页的通用页头标注与逐持仓数据块
+│   │   ├── resolve.ts       证券名称 → 代码解析
+│   │   ├── sse.ts           AI 对话的 SSE 事件流读取
+│   │   └── errors.ts        受控错误与退出码
+│   └── commands/            各命令实现（serve / holdings / quote / doctor / snapshot / calendar / stock / batch / ai）
 ├── src/
 │   ├── pages/
 │   │   ├── HoldingsPage.tsx         我的持仓（盈亏/权重/自动刷新/导出持仓）
@@ -276,6 +357,8 @@ mystokview/
 - **批量处理的结果清空了 / 提示已有任务在执行？** —— 进度与结果只在服务内存里，重启服务（开发模式下改动后端代码也会自动重启）会清空；提示「已有批量处理任务在执行」说明另一类正在跑，等它结束再点。
 - **端口冲突？** —— 后端默认 3001；CodeBuddy CLI 默认 58145 已由应用动态端口规避，若仍冲突可在 `.env` 改 `PORT`。
 - **生产部署后前端空白？** —— 需先 `npm run build` 生成 `dist/`，再用 `npm start` 启动（Express 会托管 `dist/`）。
+- **执行 mystokview 提示「服务未运行」？** —— 默认会自动在后台拉起服务；仍失败时按提示查看 `mystokview.log`（systemd 环境用 `journalctl -u mystokview`），或执行 `mystokview doctor` 体检。
+- **mystokview 连的不是我在用的那个服务？** —— 命令默认连 `http://127.0.0.1:<项目根 .env 的 PORT>`；开发模式（vite 5173）与生产模式共用同一个后端端口。要连别的实例用 `--url <地址>`。
 
 ---
 
@@ -315,3 +398,4 @@ sudo bash install.sh            # Linux：自动装 Node>=18、npm install、构
 - 实时行情：服务器安装并扫码授权 `westock`（`npm install -g westock && westock version`）；未授权时行情走本地缓存，应用仍正常运行。
 - AI 管家：目标机终端执行 `npx codebuddy login` 完成登录。
 - 日志：Linux `journalctl -u mystokview -f`；macOS `tail -f /opt/mystokview/mystokview.log`。
+- 命令行：安装器会把 `mystokview` 命令软链到 `/usr/local/bin`（不可写时放到 `~/.local/bin`，需自行加入 PATH）。`mystokview --help` 查看用法，`mystokview doctor` 做环境体检。

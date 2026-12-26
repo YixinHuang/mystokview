@@ -160,14 +160,21 @@ function objectTable(out: string[], indent: string, items: Array<Record<string, 
 }
 
 /** 递归渲染一个节点；name 为该节点的键名，depth 为嵌套深度（分区数据根节点为 0），
- * indent 为所在列表项的内容缩进（顶层为空串） */
-function renderNode(out: string[], name: string | undefined, value: unknown, depth: number, indent: string): void {
+ * indent 为所在列表项的内容缩进（顶层为空串），baseLevel 为根节点所在的小节层级（个股分析文档为 3） */
+function renderNode(
+  out: string[],
+  name: string | undefined,
+  value: unknown,
+  depth: number,
+  indent: string,
+  baseLevel = SECTION_LEVEL
+): void {
   // 深度熔断同 JsonView：超过 8 层的嵌套直接折叠为 JSON 字符串
   if (depth > MAX_DEPTH) {
     keyValue(out, indent, name, value);
     return;
   }
-  const level = SECTION_LEVEL + depth;
+  const level = baseLevel + depth;
 
   // 1. 动态表格按分类存成记录数组（如风险指标 tables）：逐个输出，各自带分类标题
   if (Array.isArray(value) && value.length > 0 && value.every((v) => pickMatrix(v, "columns", "rows"))) {
@@ -189,7 +196,7 @@ function renderNode(out: string[], name: string | undefined, value: unknown, dep
       const inner = blockTitle(out, name, level, indent);
       table(out, inner, matrix);
       for (const [k, v] of Object.entries(value)) {
-        if (k !== colsKey && k !== rowsKey) renderNode(out, k, v, depth + 1, inner);
+        if (k !== colsKey && k !== rowsKey) renderNode(out, k, v, depth + 1, inner, baseLevel);
       }
       return;
     }
@@ -225,8 +232,16 @@ function renderNode(out: string[], name: string | undefined, value: unknown, dep
   // 对象 → 递归小节
   if (isRecord(value)) {
     const inner = blockTitle(out, name, level, indent);
-    for (const [k, v] of Object.entries(value)) renderNode(out, k, v, depth + 1, inner);
+    for (const [k, v] of Object.entries(value)) renderNode(out, k, v, depth + 1, inner, baseLevel);
   }
+}
+
+/** 任意快照 payload 的一个数据块 → Markdown 片段，块级规则同上；供 CLI 终端输出复用同一套
+ * 表格 / 卡片规则。level 为根节点的小节层级（个股分析文档的数据块从 4 起），缺省供嵌在页面标题之下 */
+export function markdownBlock(name: string | undefined, value: unknown, level = SECTION_LEVEL + 1): string {
+  const out: string[] = [];
+  renderNode(out, name, value, 0, "", level);
+  return out.join("\n");
 }
 
 /** 行情缓存 → 单行表格，列与格式同页面的 stat 卡片（价格精度与持仓表一致：低于 10 保留 4 位） */

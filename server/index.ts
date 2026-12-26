@@ -48,6 +48,16 @@ const __dirname = path.dirname(__filename);
 const portRaw = Number(process.env.PORT || 3001);
 const PORT = Number.isFinite(portRaw) && portRaw > 0 ? portRaw : 3001;
 
+// 版本与启动时间供 /api/health 返回（CLI 探活与版本比对用）
+const STARTED_AT = Date.now();
+const PACKAGE_VERSION: string = (() => {
+  try {
+    return String(JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8")).version ?? "unknown");
+  } catch {
+    return "unknown";
+  }
+})();
+
 seedIfEmpty();
 
 // 启动预检：检查本地交易日表覆盖范围，超出区间时提醒追加（否则将退化推断、不含法定节假日）
@@ -2183,6 +2193,20 @@ chatSseRoute("/api/chat", runHousekeeperTurn);
 // 智能分析：独立 LLM 引擎（server/myagent.ts，OpenAI 兼容接口），与 CodeBuddy CLI 无关；
 // 历史接口按 chatdate 分组回看，读取逻辑与 Wind 一致预期等快照页一致
 chatSseRoute("/api/analyze", runAnalyzerTurn, "", analyzerHistory, "analyzer");
+
+// ---------- 健康检查 API ----------
+
+// CLI（mystokview）探活：只证明进程在运行，不调用 westock——/api/auth/status 要查 westock，
+// 占限流名额且慢，不宜作探活。pid 供 `mystokview stop` 定位进程；服务由 systemd 托管时 CLI 改走 systemctl
+app.get("/api/health", (_req, res) => {
+  res.json({
+    ok: true,
+    version: PACKAGE_VERSION,
+    pid: process.pid,
+    startedAt: new Date(STARTED_AT).toISOString(),
+    uptimeSec: Math.round((Date.now() - STARTED_AT) / 1000),
+  });
+});
 
 // 未匹配任何已注册 /api/* 路由时统一返回 JSON 404，避免落入下方 SPA 兜底返回 200 + HTML
 app.use("/api", (_req, res) => {

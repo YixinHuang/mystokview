@@ -155,7 +155,28 @@ else
   log "未知初始化系统，请手动运行: cd $INSTALL_DIR && npm start"
 fi
 
-# ---------- 7. 后续步骤提示 ----------
+# ---------- 7. 安装命令行入口 mystokview ----------
+# CLI 入口是 cli/bin.mjs（package.json 的 bin）；npm install 不会把项目自身的 bin 链接成命令，
+# 这里往 PATH 里放一个软链：/usr/local/bin 可写（root / sudo）用它，否则用 ~/.local/bin
+CLI_TARGET="$INSTALL_DIR/cli/bin.mjs"
+chmod +x "$CLI_TARGET" 2>/dev/null || true
+CLI_BIN=""
+if [ -w /usr/local/bin ] || { [ "$(id -u)" -eq 0 ] && mkdir -p /usr/local/bin 2>/dev/null; }; then
+  CLI_BIN=/usr/local/bin
+elif mkdir -p "$HOME/.local/bin" 2>/dev/null; then
+  CLI_BIN="$HOME/.local/bin"
+fi
+if [ -n "$CLI_BIN" ] && ln -sf "$CLI_TARGET" "$CLI_BIN/mystokview" 2>/dev/null; then
+  ok "已安装命令行工具 mystokview（$CLI_BIN/mystokview）"
+  case ":$PATH:" in
+    *":$CLI_BIN:"*) ;;
+    *) warn "$CLI_BIN 不在 PATH 中，请加入 PATH 后重新打开终端（如 echo 'export PATH=\$HOME/.local/bin:\$PATH' >> ~/.bashrc）" ;;
+  esac
+else
+  warn "未能安装 mystokview 命令，可用 node $CLI_TARGET 代替"
+fi
+
+# ---------- 8. 后续步骤提示 ----------
 echo
 warn "==================== 后续步骤 ===================="
 echo "1) 开放防火墙端口 $PORT："
@@ -168,4 +189,5 @@ echo "3) AI 管家：终端执行 npx codebuddy login 完成登录"
 echo "4) 查看日志："
 echo "   - Linux: journalctl -u $SERVICE_NAME -f"
 echo "   - macOS: tail -f $INSTALL_DIR/mystokview.log"
+echo "5) 命令行：mystokview --help 查看用法，mystokview doctor 做环境体检"
 echo "=================================================="
