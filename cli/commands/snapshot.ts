@@ -3,10 +3,12 @@
 import type { CliContext, CommandSpec, OptionSpec, ParsedCommand, PositionalSpec } from "../types.js";
 import { callApi } from "../lib/api.js";
 import { UsageError } from "../lib/errors.js";
-import { bold, info, outLine, printJson, warn } from "../lib/output.js";
+import { bold, dim, heading, info, outLine, printJson, warn, yellow } from "../lib/output.js";
+import { printBlock } from "../lib/render.js";
 import { resolveHolding } from "../lib/resolve.js";
 import {
   assertDate,
+  hasValue,
   printSnapshotItems,
   printSnapshotMeta,
   snapshotExitCode,
@@ -311,8 +313,116 @@ const WIND_OPTIONS: OptionSpec[] = [
 const WIND_POSITIONAL: PositionalSpec = {
   name: "类别",
   required: true,
-  desc: "数据类别：news 新闻 / consensus 一致预期 / valuation 估值 / profile 公司画像 / risk 风险指标 / events 事件 / moneyflow 资金流向 / updates 公司动态 / technical 技术分析",
+  desc: "数据类别：news 新闻 / consensus 一致预期 / valuation 估值 / profile 公司画像 / risk 风险指标 / events 事件 / moneyflow 资金流向 / updates 公司动态 / technical 技术分析 / summarydata 个股综合数据（一致预期 + 估值 + 风险指标 + 资金流向 + 技术分析）",
 };
+
+/** Wind 个股综合数据（/api/wind-summary）：一致预期 / 估值 / 风险指标 / 资金流向 / 技术分析的汇总，不含新闻、公司画像、事件。
+ * 服务端逐个类别调用各自路由的处理函数（串行、共用全局限流），这里只负责调用与排版 */
+const WIND_SUMMARY_KEY = "summarydata";
+
+interface SummarySection {
+  key: string;
+  label: string;
+  /** 该类别这次返回的快照日期（各类别可能不同），null 表示没有这一只的快照 */
+  date: string | null;
+  unsupported?: boolean;
+  error?: string | null;
+  noData?: boolean;
+  data: unknown;
+}
+
+type SummarySource = Omit<SnapshotPayload, "items"> & {
+  key: string;
+  label: string;
+  path: string;
+  /** 本次是否发起了抓取（--refresh / --code，或该类别库内无数据而实时抓取） */
+  fetched: boolean;
+};
+
+interface SummaryResponse {
+  items: Array<{ code: string; name: string; sections: SummarySection[] }>;
+  sources: SummarySource[];
+  code: string | null;
+  offline?: boolean;
+  fetched: boolean;
+}
+
+/** 退出码：全程只读库为 0；有类别发起了抓取时，任一类别带 error / configMissing / 没抓到当日数据即按业务失败计 */
+function windSummaryExitCode(p: SummaryResponse): number {
+  if (!p.fetched) return 0;
+  return (p.sources ?? []).some((s) => s.fetched && (s.configMissing || s.error || s.refreshed?.noData)) ? 1 : 0;
+}
+
+/** 逐持仓打印：每个类别一个小节，标题带该类别的快照日期 */
+function printSummaryItems(p: SummaryResponse): void {
+  const items = Array.isArray(p.items) ? p.items : [];
+  if (items.length === 0) {
+    outLine("（暂无持仓）");
+    return;
+  }
+  for (const item of items) {
+    heading(`${item.name}（${item.code}）`);
+    for (const s of item.sections ?? []) {
+      const when = s.date ? `快照日期 ${s.date}` : p.offline ? "库内无快照" : "无快照";
+      outLine(bold(`${s.label.replace(/^Wind/, "")} · ${when}`));
+      if (s.unsupported) {
+        outLine(dim("非股票持仓，该功能仅支持股票"));
+        outLine();
+        continue;
+      }
+      if (s.error) outLine(yellow(`⚠ ${s.noData ? "未查询到当日数据" : "抓取失败"}：${s.error}`));
+      else if (s.noData) outLine(yellow("⚠ 未查询到当日数据"));
+      if (hasValue(s.data)) printBlock(undefined, s.data);
+      else outLine("（无数据）");
+      outLine();
+    }
+  }
+}
+
+/** 每个类别一行来源标注（写 stderr），只在该类别出错或没抓到当日数据时追加警告；历史数据的提示由调用方汇总成一条 */
+function printSummarySource(s: SummarySource, offlineCode: string | undefined): void {
+  if (offlineCode && s.date === null) {
+    // --codeoffline 而库内没有这一只的快照：接口回空视图，直接说明，不打印「快照日期 —」
+    info(`${s.label}：库内无 ${offlineCode} 的快照`);
+    return;
+  }
+  const when = s.refreshed && !s.refreshed.noData ? `已实时抓取 ${s.refreshed.code}` : s.fromDb ? "本地快照" : "实时抓取";
+  info(`${s.label}：${s.date ?? "无快照"}（${when}）`);
+  if (s.configMissing) warn(s.error ?? "未配置万得 API Key");
+  else if (s.refreshed?.noData) warn(`未查询到 ${s.refreshed.code} 的当日数据${s.error ? `：${s.error}` : ""}`);
+  else if (s.error) warn(s.error);
+}
+
+async function runWindSummary({ ctx, flags }: { ctx: CliContext; flags: SnapshotFlags }): Promise<number> {
+  const offline = flags.codeOffline !== undefined;
+  const single = flags.codeInput !== undefined ? flags.codeInput : flags.codeOffline;
+  const code = single !== undefined ? (await resolveHolding(ctx, single)).code : undefined;
+  const requested = flags.refresh || flags.codeInput !== undefined;
+  if (!flags.date && !offline) {
+    info(
+      requested
+        ? "正在逐个类别实时抓取（调用万得 MCP、消耗积分）：五个类别串行执行、受 QPS 限流，可能需要一两分钟…"
+        : "正在读取，库内无数据的类别将实时抓取（调用万得 MCP）…"
+    );
+  }
+  const payload = await callApi<SummaryResponse>(ctx, "GET", "/api/wind-summary", {
+    query: { date: flags.date, code, offline: offline ? "1" : undefined, force: flags.refresh ? "1" : undefined },
+    timeoutMs: null,
+  });
+  if (ctx.json) {
+    printJson(payload);
+    return windSummaryExitCode(payload);
+  }
+  const sources = payload.sources ?? [];
+  for (const s of sources) printSummarySource(s, offline ? code : undefined);
+  // 展示的是历史快照时统一提示一次怎么做才是最新的（--date 是用户指定的日期，不必提示）
+  if (!flags.date && sources.some((s) => s.date && s.isHistorical)) {
+    const how = offline || flags.codeInput !== undefined ? `--code ${code}` : "--refresh";
+    warn(`以上含历史快照，要获取最新数据请用 ${how}`);
+  }
+  printSummaryItems(payload);
+  return windSummaryExitCode(payload);
+}
 
 export const windCmd: CommandSpec = {
   name: "wind",
@@ -323,14 +433,15 @@ export const windCmd: CommandSpec = {
   options: WIND_OPTIONS,
   run: async (cmd, ctx) => {
     const category = (cmd.positionals[0] ?? "").trim();
+    const flags = readFlags(cmd.values);
+    if (category === WIND_SUMMARY_KEY) return runWindSummary({ ctx, flags });
     const def = WIND_CATEGORIES.find((c) => c.key === category);
     if (!def) {
       throw new UsageError(
         `未知类别：${category || "（空）"}`,
-        `可选类别：${WIND_CATEGORIES.map((c) => c.key).join("、")}`
+        `可选类别：${WIND_CATEGORIES.map((c) => c.key).join("、")}、${WIND_SUMMARY_KEY}`
       );
     }
-    const flags = readFlags(cmd.values);
     return runSnapshot({
       ctx,
       flags,

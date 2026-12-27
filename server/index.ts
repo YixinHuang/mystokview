@@ -1886,6 +1886,101 @@ const windTechnicalRoute = windToolRoute("/api/wind-technical", windTechnicalSna
 });
 const windProfileRoute = windToolRoute("/api/wind-profile", windProfileSnapshotRepo, "stock_get_company_profile");
 
+// ---------- Wind 个股综合数据（CLI 的 wind summarydata）----------
+// 一致预期 / 估值 / 风险指标 / 资金流向 / 技术分析的汇总，不含新闻、公司画像、事件。每个类别直接调各自路由的处理函数
+//（callRoute 进程内调用，同批量处理），加载规则、落库、Key 池与限流（全局 WindMCPClient.limiter，QPS 取 WIND_API_QPS）
+// 都与页面一致；类别之间串行执行，不额外放大对万得的并发。query 原样转发：date / code / offline / force
+const WIND_SUMMARY_SOURCES = [
+  { key: "consensus", label: "Wind一致预期", path: "/api/wind-consensus", handler: () => windConsensusRoute, data: (item: any) => item.consensus },
+  { key: "valuation", label: "Wind估值", path: "/api/wind-valuation", handler: () => windValuationRoute, data: (item: any) => item.data },
+  { key: "risk", label: "Wind风险指标", path: "/api/wind-risk", handler: () => windRiskRoute, data: (item: any) => item.tables },
+  { key: "moneyflow", label: "Wind资金流向", path: "/api/wind-moneyflow", handler: () => windMoneyFlowRoute, data: (item: any) => item.moneyflow },
+  { key: "technical", label: "Wind技术分析", path: "/api/wind-technical", handler: () => windTechnicalRoute, data: (item: any) => item.data },
+];
+
+app.get("/api/wind-summary", async (req, res) => {
+  try {
+    const code = String(req.query.code ?? "").trim();
+    const queryDate = String(req.query.date ?? "").trim();
+    const query: Record<string, string> = {
+      ...(SNAP_DATE_RE.test(queryDate) ? { date: queryDate } : {}),
+      ...(code ? { code } : {}),
+      ...(code && req.query.offline === "1" ? { offline: "1" } : {}),
+      ...(req.query.force === "1" ? { force: "1" } : {}),
+    };
+    const itemsByKey = new Map<string, Map<string, any>>();
+    const sources: Array<{
+      key: string;
+      label: string;
+      path: string;
+      date: string | null;
+      snapshotDate: string | null;
+      fromDb: boolean;
+      isHistorical: boolean;
+      availableDates: string[];
+      configMissing: boolean;
+      refreshed: { code: string; noData: boolean } | null;
+      offline: boolean;
+      fetched: boolean;
+      error: string | null;
+    }> = [];
+    for (const s of WIND_SUMMARY_SOURCES) {
+      let body: any;
+      try {
+        body = (await callRoute(s.handler(), query)).body;
+      } catch (e: any) {
+        // 路由回 4xx/5xx 或抛错：记为该类别的失败，继续其余类别
+        body = { items: [], date: null, fromDb: false, error: String(e?.message ?? e) };
+      }
+      const itemMap = new Map<string, any>();
+      for (const item of Array.isArray(body.items) ? body.items : []) {
+        if (item?.code) itemMap.set(item.code, item);
+      }
+      itemsByKey.set(s.key, itemMap);
+      sources.push({
+        key: s.key,
+        label: s.label,
+        path: s.path,
+        // 各路由的日期字段不统一（实时抓取分支只带 snapshotDate），同 CLI 页头的取法
+        date: body.snapshotDate ?? body.date ?? null,
+        snapshotDate: body.snapshotDate ?? null,
+        fromDb: !!body.fromDb,
+        isHistorical: !!body.isHistorical,
+        availableDates: body.availableDates ?? [],
+        configMissing: !!body.configMissing,
+        refreshed: body.refreshed ?? null,
+        offline: body.offline === true,
+        // 本次是否发起了抓取：--refresh / --code，或该类别库内无数据而实时抓取（Wind 路由实时分支 fromDb 为 false）
+        fetched: query.force === "1" || !!code || body.fromDb === false,
+        error: body.error ?? null,
+      });
+    }
+    const rows = holdingRepo.list();
+    const targets = code ? rows.filter((r) => r.code === code) : rows;
+    if (code && targets.length === 0) return res.status(404).json({ error: "持仓中不存在该证券" });
+    const items = targets.map((r) => ({
+      code: r.code,
+      name: r.name,
+      sections: WIND_SUMMARY_SOURCES.map((s) => {
+        const source = sources.find((x) => x.key === s.key)!;
+        const item = itemsByKey.get(s.key)?.get(r.code);
+        return {
+          key: s.key,
+          label: s.label,
+          date: source.date,
+          unsupported: !!item?.unsupported,
+          error: item?.error || null,
+          noData: !!source.refreshed?.noData,
+          data: item ? s.data(item) : null,
+        };
+      }),
+    }));
+    res.json({ items, sources, code: code || null, offline: query.offline === "1", fetched: sources.some((s) => s.fetched) });
+  } catch (e: any) {
+    res.status(500).json({ error: String(e?.message ?? e) });
+  }
+});
+
 // ---------- 批量处理 API ----------
 
 /** 非空判断：null/undefined、空数组、无键对象都算空（Wind 工具返回的 data 形状因工具而异） */

@@ -38,7 +38,7 @@ export const nonEmpty = (v: unknown): boolean =>
   v !== null && v !== undefined && (typeof v !== "object" || Object.keys(v).length > 0);
 
 /** 递归看是否含有真正的值：读库没有快照时条目形如 { tech: null, chip: null }，键在但全是空，不必逐字段打印 */
-function hasValue(v: unknown): boolean {
+export function hasValue(v: unknown): boolean {
   if (!nonEmpty(v)) return false;
   if (typeof v !== "object") return true;
   if (Array.isArray(v)) return v.some(hasValue);

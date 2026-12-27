@@ -259,6 +259,7 @@ npx codebuddy login     # 浏览器登录（推荐）
 | 研究数据 | `news` / `technical` / `consensus` / `reports` / `fundflow` / `block` | 六个 westock 快照页（我的新闻 / 技术分析 / 一致预期 / 我的研报 / 资金流向 / 大宗交易）。加载规则与网页相同：不带参数按交易日规则读库（库内没有可读的快照时才实时抓取）；`--refresh` 强制实时抓取并落库；`--date YYYY-MM-DD` 只读该日快照、不联网。`news --detail <ID>`、`reports --detail <ID>` 查看正文 |
 | 研究数据 | （同上）`fundflow --code <证券>` | 单只刷新；只有资金流向与九个 Wind 页面提供 `--code`（其余五个 westock 页面的服务端接口不支持单只刷新，故不提供该选项）。带 `--code` 时只抓取并展示这一只，页头标注「已实时抓取 X」，没抓到当日数据会明示 |
 | 研究数据 | `wind <类别>` | 九个万得页面：news（Wind新闻）/ consensus（一致预期）/ valuation（估值）/ profile（公司画像）/ risk（风险指标）/ events（事件）/ moneyflow（资金流向）/ updates（公司动态）/ technical（技术分析）；同样支持 `--date` / `--refresh` / `--code`，实时抓取会调用万得 MCP、消耗积分；另有 `--codeoffline <证券>` 只读数据库里这一只最近日期的快照（不联网，与其它取数选项互斥） |
+| 研究数据 | `wind summarydata` | 个股综合数据：一致预期 / 估值 / 风险指标 / 资金流向 / 技术分析的汇总（不含新闻、公司画像、事件），逐持仓分五个小节展示、各带自己的快照日期；选项同上。带 `--code` 时服务端按类别串行抓取这一只（一只约 8 次万得调用），每次调用都受 `WIND_API_QPS` 限流，不额外放大并发；某个类别没抓到当日数据时其余照常展示，退出码为 1 |
 | 研究数据 | `calendar` | 今日是否 A 股交易日与最近一个交易日 |
 | 研究数据 | `stock <代码\|名称> [--date 日期] [--export]` | 个股分析汇总（只读本地库，不联网）；输出与导出文件内容一致，`--export` 同时写入 `data/md/<名称><日期>.MD` |
 | 批量 | `batch <free\|windtech\|windbasic>` | 同「批量处理」页的三个按钮：启动后台任务并轮询到结束，打印进度、结果表与明细；Ctrl-C 只停止等待，任务仍在服务端继续 |
