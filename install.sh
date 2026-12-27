@@ -157,7 +157,8 @@ fi
 
 # ---------- 7. 安装命令行入口 mystokview ----------
 # CLI 入口是 cli/bin.mjs（package.json 的 bin）；npm install 不会把项目自身的 bin 链接成命令，
-# 这里往 PATH 里放一个软链：/usr/local/bin 可写（root / sudo）用它，否则用 ~/.local/bin
+# 这里往 PATH 里放软链：/usr/local/bin 可写（root / sudo）用它，否则用 ~/.local/bin。
+# mystockview 是同一入口的别名（常见误拼，与 package.json 的 bin 一致），两个拼写都能用
 CLI_TARGET="$INSTALL_DIR/cli/bin.mjs"
 chmod +x "$CLI_TARGET" 2>/dev/null || true
 CLI_BIN=""
@@ -167,7 +168,8 @@ elif mkdir -p "$HOME/.local/bin" 2>/dev/null; then
   CLI_BIN="$HOME/.local/bin"
 fi
 if [ -n "$CLI_BIN" ] && ln -sf "$CLI_TARGET" "$CLI_BIN/mystokview" 2>/dev/null; then
-  ok "已安装命令行工具 mystokview（$CLI_BIN/mystokview）"
+  ln -sf "$CLI_TARGET" "$CLI_BIN/mystockview" 2>/dev/null || true
+  ok "已安装命令行工具 mystokview（$CLI_BIN/mystokview，别名 mystockview）"
   case ":$PATH:" in
     *":$CLI_BIN:"*) ;;
     *) warn "$CLI_BIN 不在 PATH 中，请加入 PATH 后重新打开终端（如 echo 'export PATH=\$HOME/.local/bin:\$PATH' >> ~/.bashrc）" ;;

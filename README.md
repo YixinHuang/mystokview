@@ -238,6 +238,8 @@ npx codebuddy login     # 浏览器登录（推荐）
 - 开发目录下：`npx mystokview --help`（或 `npm run cli -- --help`）
 - 用 `install.sh` 安装后：`mystokview` 已在 PATH 里（见「发行版安装包」）
 
+命令名也可写作 `mystockview`（同一入口的别名，两种拼写等效），下文统一写 `mystokview`。
+
 服务未运行时，命令会自动在后台拉起服务（macOS 上是脱离终端的后台进程，日志写安装目录下的 `mystokview.log`；Linux 上服务由 systemd 托管时改走 `systemctl`，没有权限时提示 `sudo systemctl start mystokview`）。用 `--no-autostart` 关闭自动拉起；`status` 与 `stop` 本身不会触发拉起。
 
 ### 命令清单
@@ -255,8 +257,8 @@ npx codebuddy login     # 浏览器登录（推荐）
 | 行情 | `search <关键词>` | 按代码或名称搜索证券代码 |
 | 行情 | `auth [--open]` | 查看 westock 授权状态；未授权时给出授权链接并退出码 4，`--open` 用系统浏览器打开 |
 | 研究数据 | `news` / `technical` / `consensus` / `reports` / `fundflow` / `block` | 六个 westock 快照页（我的新闻 / 技术分析 / 一致预期 / 我的研报 / 资金流向 / 大宗交易）。加载规则与网页相同：不带参数按交易日规则读库（库内没有可读的快照时才实时抓取）；`--refresh` 强制实时抓取并落库；`--date YYYY-MM-DD` 只读该日快照、不联网。`news --detail <ID>`、`reports --detail <ID>` 查看正文 |
-| 研究数据 | （同上）`fundflow --code <证券>` | 单只刷新；只有资金流向与九个 Wind 页面提供 `--code`（其余五个 westock 页面的服务端接口不支持单只刷新，故不提供该选项） |
-| 研究数据 | `wind <类别>` | 九个万得页面：news（Wind新闻）/ consensus（一致预期）/ valuation（估值）/ profile（公司画像）/ risk（风险指标）/ events（事件）/ moneyflow（资金流向）/ updates（公司动态）/ technical（技术分析）；同样支持 `--date` / `--refresh` / `--code`，实时抓取会调用万得 MCP、消耗积分 |
+| 研究数据 | （同上）`fundflow --code <证券>` | 单只刷新；只有资金流向与九个 Wind 页面提供 `--code`（其余五个 westock 页面的服务端接口不支持单只刷新，故不提供该选项）。带 `--code` 时只抓取并展示这一只，页头标注「已实时抓取 X」，没抓到当日数据会明示 |
+| 研究数据 | `wind <类别>` | 九个万得页面：news（Wind新闻）/ consensus（一致预期）/ valuation（估值）/ profile（公司画像）/ risk（风险指标）/ events（事件）/ moneyflow（资金流向）/ updates（公司动态）/ technical（技术分析）；同样支持 `--date` / `--refresh` / `--code`，实时抓取会调用万得 MCP、消耗积分；另有 `--codeoffline <证券>` 只读数据库里这一只最近日期的快照（不联网，与其它取数选项互斥） |
 | 研究数据 | `calendar` | 今日是否 A 股交易日与最近一个交易日 |
 | 研究数据 | `stock <代码\|名称> [--date 日期] [--export]` | 个股分析汇总（只读本地库，不联网）；输出与导出文件内容一致，`--export` 同时写入 `data/md/<名称><日期>.MD` |
 | 批量 | `batch <free\|windtech\|windbasic>` | 同「批量处理」页的三个按钮：启动后台任务并轮询到结束，打印进度、结果表与明细；Ctrl-C 只停止等待，任务仍在服务端继续 |
@@ -269,7 +271,7 @@ npx codebuddy login     # 浏览器登录（推荐）
 
 每个命令都接受，写在命令前后均可：
 
-- `--json`：按接口响应原样输出 JSON。数据一律写 stdout、提示与警告一律写 stderr，可直接接 `jq`（如 `mystokview holdings --json | jq .summary`）
+- `--json`：按接口响应输出 JSON。数据一律写 stdout、提示与警告一律写 stderr，可直接接 `jq`（如 `mystokview holdings --json | jq .summary`）。唯一例外：研究数据页带 `--code` 时 `items` 只保留该股票
 - `--url <地址>`：指向另一个服务实例（如内网另一台机器上的 `http://192.168.1.10:3001`）；缺省 `http://127.0.0.1:<项目根 .env 的 PORT，默认 3001>`。`/api/*` 无鉴权，只应指向可信内网中的实例
 - `--no-color`：关闭着色；非终端输出（管道 / 重定向）与设置 `NO_COLOR` 时自动关闭。涨红跌绿、权重分档色与页面一致
 - `--no-autostart`：服务未运行时不自动拉起，直接报错（退出码 3）
@@ -282,13 +284,13 @@ npx codebuddy login     # 浏览器登录（推荐）
 | `1` | 业务失败（接口报错、批量处理部分完成或失败、AI 返回错误事件） |
 | `2` | 参数错误 |
 | `3` | 服务不可达 |
-| `4` | westock 未授权 |
+| `4` | westock 未授权（`auth` / `quote` / `search` 未授权，或研究数据页以 `--refresh` / `--code` 发起抓取时未授权；只读库不受影响） |
 | `130` | 用户中断（Ctrl-C） |
 
 ### 使用约定
 
 - 行情来自本地缓存时（westock 未授权或查询失败），命令会在 stderr 明确提示「非实时」，不会把缓存行情当成实时数据展示。
-- 研究数据页不带参数时按交易日规则读库，库内没有可读的快照（如交易日尚未刷新）时才实时抓取；`--refresh` / `--code` 一定实时抓取（Wind 页面消耗积分）；`--date` 只读该日快照、不联网。
+- 研究数据页不带参数时按交易日规则读库，库内没有可读的快照（如交易日尚未刷新）时才实时抓取；`--refresh` / `--code` 一定实时抓取（Wind 页面消耗积分），`--code` 只抓取并展示这一只；`--date` 只读该日快照、不联网；Wind 页面的 `--codeoffline` 只读该股票库内最近日期的快照，不联网，库内没有时提示改用 `--code`。
 - 命令行接受证券代码或持仓名称；名称匹配到多只时会列出候选并要求改用代码。
 - `--help` 可加在任何命令后查看用法；`mystokview --help` 列出全部命令。
 
@@ -318,7 +320,7 @@ mystokview/
 │   ├── stockAnalysisMd.ts   个股分析汇总结果转 Markdown 纯函数（块级渲染函数 `markdownBlock` 供 CLI 复用）
 │   └── holdingsMd.ts        持仓明细转 Markdown 纯函数
 ├── cli/
-│   ├── bin.mjs              mystokview 命令入口（经项目自带的 tsx 加载 TS 源码）
+│   ├── bin.mjs              mystokview 命令入口（经项目自带的 tsx 加载 TS 源码；mystockview 是同一入口的别名）
 │   ├── index.ts             解析参数、分发命令、统一错误处理与退出码
 │   ├── types.ts             命令规格（CommandSpec）与运行上下文类型
 │   ├── lib/
@@ -401,6 +403,8 @@ mystokview/
 - **生产部署后前端空白？** —— 需先 `npm run build` 生成 `dist/`，再用 `npm start` 启动（Express 会托管 `dist/`）。
 - **执行 mystokview 提示「服务未运行」？** —— 默认会自动在后台拉起服务；仍失败时按提示查看 `mystokview.log`（systemd 环境用 `journalctl -u mystokview`），或执行 `mystokview doctor` 体检。
 - **mystokview 连的不是我在用的那个服务？** —— 命令默认连 `http://127.0.0.1:<项目根 .env 的 PORT>`；开发模式（vite 5173）与生产模式共用同一个后端端口。要连别的实例用 `--url <地址>`。
+- **`npx mystokview …` 报 `E404` / `404 Not Found`？** —— 命令名拼错了。项目没有发布到 npm，名字对不上本地 `package.json` 的 `bin` 时，npx 会把它当成公开包去仓库找。正确拼写是 `mystokview` 或别名 `mystockview`。
+- **`npx mystockview` 报 `command not found`，而 `npx mystokview` 正常？** —— 这台机器的 npx 缓存是加别名之前建立的，里面没有别名的命令链接。删除 `~/.npm/_npx/` 下对应的目录后重试，npx 会重建缓存；新机器首次运行即正常。用 `install.sh` 安装的命令不受影响。
 
 ---
 
@@ -440,4 +444,4 @@ sudo bash install.sh            # Linux：自动装 Node>=18、npm install、构
 - 实时行情：服务器安装并扫码授权 `westock`（`npm install -g westock && westock version`）；未授权时行情走本地缓存，应用仍正常运行。
 - AI 管家：目标机终端执行 `npx codebuddy login` 完成登录。
 - 日志：Linux `journalctl -u mystokview -f`；macOS `tail -f /opt/mystokview/mystokview.log`。
-- 命令行：安装器会把 `mystokview` 命令软链到 `/usr/local/bin`（不可写时放到 `~/.local/bin`，需自行加入 PATH）。`mystokview --help` 查看用法，`mystokview doctor` 做环境体检。
+- 命令行：安装器会把 `mystokview` 命令及其别名 `mystockview` 软链到 `/usr/local/bin`（不可写时放到 `~/.local/bin`，需自行加入 PATH）。`mystokview --help` 查看用法，`mystokview doctor` 做环境体检。

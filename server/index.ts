@@ -858,6 +858,20 @@ app.get("/api/wind-news", async (req, res) => {
 
     // —— 单独刷新（?code=）：仅实时抓取一只股票，当日记录优先、其余持仓从最近日期记录补齐后合并落库 ——
     const singleCode = String(req.query.code ?? "").trim();
+    // —— 离线单只（?code=X&offline=1）：只读该股票库内最近日期的快照，不联网、不落库（CLI 的 --codeoffline）——
+    if (singleCode && req.query.offline === "1") {
+      const target = rows.find((r) => r.code === singleCode);
+      if (!target) return res.status(404).json({ error: "持仓中不存在该证券" });
+      return res.json(
+        offlineSingleView(windNewsSnapshotRepo, target, today, false, (p) => ({
+          code: target.code,
+          name: target.name,
+          news: p?.news ?? [],
+          announcements: p?.announcements ?? [],
+          error: p?.error || null,
+        }))
+      );
+    }
     if (singleCode) {
       const target = rows.find((r) => r.code === singleCode);
       if (!target) return res.status(404).json({ error: "持仓中不存在该证券" });
@@ -1062,6 +1076,20 @@ const windConsensusRoute = getRoute("/api/wind-consensus", async (req, res) => {
 
     // —— 单独刷新（?code=）：仅实时抓取一只股票，当日记录优先、其余持仓从最近日期记录补底合并落库 ——
     const singleCode = String(req.query.code ?? "").trim();
+    // —— 离线单只（?code=X&offline=1）：只读该股票库内最近日期的快照，不联网、不落库（CLI 的 --codeoffline）——
+    if (singleCode && req.query.offline === "1") {
+      const target = rows.find((r) => r.code === singleCode);
+      if (!target) return res.status(404).json({ error: "持仓中不存在该证券" });
+      return res.json(
+        offlineSingleView(windConsensusSnapshotRepo, target, today, true, (p, unsupported) => ({
+          code: target.code,
+          name: target.name,
+          consensus: p?.consensus ?? null,
+          error: p?.error || null,
+          unsupported,
+        }))
+      );
+    }
     if (singleCode) {
       const target = rows.find((r) => r.code === singleCode);
       if (!target) return res.status(404).json({ error: "持仓中不存在该证券" });
@@ -1190,6 +1218,19 @@ const windRiskRoute = getRoute("/api/wind-risk", async (req, res) => {
 
     // —— 单独刷新（?code=）：仅实时抓取一只股票，当日记录优先、其余持仓从最近日期记录补底合并落库 ——
     const singleCode = String(req.query.code ?? "").trim();
+    // —— 离线单只（?code=X&offline=1）：只读该股票库内最近日期的快照，不联网、不落库（CLI 的 --codeoffline）——
+    if (singleCode && req.query.offline === "1") {
+      const target = rows.find((r) => r.code === singleCode);
+      if (!target) return res.status(404).json({ error: "持仓中不存在该证券" });
+      return res.json(
+        offlineSingleView(windRiskSnapshotRepo, target, today, false, (p) => ({
+          code: target.code,
+          name: target.name,
+          tables: p?.tables ?? [],
+          error: p?.error || null,
+        }))
+      );
+    }
     if (singleCode) {
       const target = rows.find((r) => r.code === singleCode);
       if (!target) return res.status(404).json({ error: "持仓中不存在该证券" });
@@ -1329,6 +1370,19 @@ const windEventsRoute = getRoute("/api/wind-events", async (req, res) => {
 
     // —— 单独刷新（?code=）：仅实时抓取一只股票，当日记录优先、其余持仓从最近日期记录补底合并落库 ——
     const singleCode = String(req.query.code ?? "").trim();
+    // —— 离线单只（?code=X&offline=1）：只读该股票库内最近日期的快照，不联网、不落库（CLI 的 --codeoffline）——
+    if (singleCode && req.query.offline === "1") {
+      const target = rows.find((r) => r.code === singleCode);
+      if (!target) return res.status(404).json({ error: "持仓中不存在该证券" });
+      return res.json(
+        offlineSingleView(windEventsSnapshotRepo, target, today, false, (p) => ({
+          code: target.code,
+          name: target.name,
+          tables: p?.tables ?? [],
+          error: p?.error || null,
+        }))
+      );
+    }
     if (singleCode) {
       const target = rows.find((r) => r.code === singleCode);
       if (!target) return res.status(404).json({ error: "持仓中不存在该证券" });
@@ -1473,6 +1527,19 @@ const windMoneyFlowRoute = getRoute("/api/wind-moneyflow", async (req, res) => {
 
     // —— 单独刷新（?code=）：仅实时抓取一只股票，当日记录优先、其余持仓从最近日期记录补底合并落库 ——
     const singleCode = String(req.query.code ?? "").trim();
+    // —— 离线单只（?code=X&offline=1）：只读该股票库内最近日期的快照，不联网、不落库（CLI 的 --codeoffline）——
+    if (singleCode && req.query.offline === "1") {
+      const target = rows.find((r) => r.code === singleCode);
+      if (!target) return res.status(404).json({ error: "持仓中不存在该证券" });
+      return res.json(
+        offlineSingleView(windMoneyFlowSnapshotRepo, target, today, false, (p) => ({
+          code: target.code,
+          name: target.name,
+          moneyflow: p?.moneyflow ?? null,
+          error: p?.error || null,
+        }))
+      );
+    }
     if (singleCode) {
       const target = rows.find((r) => r.code === singleCode);
       if (!target) return res.status(404).json({ error: "持仓中不存在该证券" });
@@ -1594,6 +1661,31 @@ function mergeSingleRefresh(repo: SnapshotRepo, code: string, today: string, pay
   repo.upsertMany(upserts);
 }
 
+/** 单股票离线视图（?code=X&offline=1，CLI 的 --codeoffline）：取该股票库内最近日期的快照，只读、不联网、不落库。
+ * toItem 把该快照的 payload（无快照时为 undefined）整成与该路由其它模式同形的条目；stockOnly 的路由对非股票不看快照、条目带 unsupported */
+function offlineSingleView(
+  repo: SnapshotRepo,
+  target: HoldingRow,
+  today: string,
+  stockOnly: boolean,
+  toItem: (payload: any, unsupported: boolean) => unknown
+) {
+  const unsupported = stockOnly && !isStockCode(target.code);
+  const latest = unsupported ? null : repo.getLatestByCode(target.code);
+  const date = latest?.date ?? null;
+  return {
+    items: [toItem(latest?.payload, unsupported)],
+    date,
+    fromDb: true,
+    snapshotDate: date,
+    isHistorical: date !== null && date !== today,
+    availableDates: repo.listDates(),
+    configMissing: false,
+    offline: true,
+    error: null,
+  };
+}
+
 function windToolRoute(
   path: string,
   repo: SnapshotRepo,
@@ -1659,6 +1751,20 @@ function windToolRoute(
 
       // —— 单独刷新（?code=）：仅实时抓取一只股票，当日记录优先、其余持仓从最近日期记录补底合并落库 ——
       const singleCode = String(req.query.code ?? "").trim();
+      // —— 离线单只（?code=X&offline=1）：只读该股票库内最近日期的快照，不联网、不落库（CLI 的 --codeoffline）——
+      if (singleCode && req.query.offline === "1") {
+        const target = rows.find((r) => r.code === singleCode);
+        if (!target) return res.status(404).json({ error: "持仓中不存在该证券" });
+        return res.json(
+          offlineSingleView(repo, target, today, !!opts?.stockOnly, (p, unsupported) => ({
+            code: target.code,
+            name: target.name,
+            data: p?.data ?? null,
+            error: p?.error || null,
+            ...(opts?.stockOnly ? { unsupported } : {}),
+          }))
+        );
+      }
       if (singleCode) {
         const target = rows.find((r) => r.code === singleCode);
         if (!target) return res.status(404).json({ error: "持仓中不存在该证券" });

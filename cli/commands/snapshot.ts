@@ -3,7 +3,7 @@
 import type { CliContext, CommandSpec, OptionSpec, ParsedCommand, PositionalSpec } from "../types.js";
 import { callApi } from "../lib/api.js";
 import { UsageError } from "../lib/errors.js";
-import { bold, info, outLine, printJson } from "../lib/output.js";
+import { bold, info, outLine, printJson, warn } from "../lib/output.js";
 import { resolveHolding } from "../lib/resolve.js";
 import {
   assertDate,
@@ -21,20 +21,29 @@ const GROUP = "研究数据";
 interface SnapshotFlags {
   date: string | undefined;
   codeInput: string | undefined;
+  /** --codeoffline（仅 Wind 页）：只读该股票库内最近日期的快照 */
+  codeOffline: string | undefined;
   refresh: boolean;
 }
 
-/** --date / --code / --refresh 的互斥校验（--detail 另在各命令内校验） */
+/** --date / --code / --codeoffline / --refresh 的互斥校验（--detail 另在各命令内校验） */
 function readFlags(values: Record<string, any>): SnapshotFlags {
   const date = assertDate(values.date);
   const codeInput = typeof values.code === "string" ? values.code.trim() : undefined;
+  const codeOffline = typeof values.codeoffline === "string" ? values.codeoffline.trim() : undefined;
   const refresh = values.refresh === true;
   if (date && codeInput !== undefined) throw new UsageError("--date 与 --code 不能同时使用");
   if (date && refresh) {
     throw new UsageError("--date 与 --refresh 不能同时使用", "--date 只读该日快照，要看实时数据请去掉 --date");
   }
   if (codeInput !== undefined && refresh) throw new UsageError("--code 与 --refresh 不能同时使用");
-  return { date, codeInput, refresh };
+  if (codeOffline !== undefined) {
+    if (date || codeInput !== undefined || refresh) {
+      throw new UsageError("--codeoffline 不能与 --date / --code / --refresh 同时使用");
+    }
+    if (!codeOffline) throw new UsageError("--codeoffline 需要提供证券代码或持仓名称");
+  }
+  return { date, codeInput, codeOffline, refresh };
 }
 
 function summaryLine(p: SnapshotResponse, build: (s: Record<string, number>) => string): string | null {
@@ -59,6 +68,28 @@ interface RunSnapshotArgs {
 }
 
 async function runSnapshot({ ctx, flags, path, view, summary }: RunSnapshotArgs): Promise<number> {
+  // --codeoffline：只读该股票库内最近日期的快照，不联网（服务端 ?code=X&offline=1）
+  if (flags.codeOffline !== undefined) {
+    const offlineCode = (await resolveHolding(ctx, flags.codeOffline)).code;
+    const payload = await callApi<SnapshotResponse>(ctx, "GET", path, { query: { code: offlineCode, offline: "1" } });
+    if (ctx.json) {
+      printJson(payload);
+      return snapshotExitCode(payload, false);
+    }
+    const item = Array.isArray(payload.items) ? payload.items[0] : undefined;
+    if (payload.date === null) {
+      // 库里没有这只的快照：非股票持仓沿用通用提示，其余给出下一步（改用 --code 实时抓取）
+      if (item?.unsupported) printSnapshotItems(payload, view);
+      else {
+        const label = item?.name ? `${item.name}（${item.code}）` : offlineCode;
+        warn(`库内没有 ${label} 的${view.label}快照；要实时抓取这一只请改用 --code ${offlineCode}`);
+      }
+      return 0;
+    }
+    printSnapshotMeta(payload, view, { refreshHint: `要实时抓取这一只请改用 --code ${offlineCode}` });
+    printSnapshotItems(payload, view, { emptyText: `（接口未返回 ${offlineCode} 的数据）` });
+    return snapshotExitCode(payload, false);
+  }
   const code = flags.codeInput !== undefined ? (await resolveHolding(ctx, flags.codeInput)).code : undefined;
   const requested = flags.refresh || code !== undefined;
   if (view.kind === "westock") {
@@ -76,16 +107,23 @@ async function runSnapshot({ ctx, flags, path, view, summary }: RunSnapshotArgs)
     timeoutMs: null,
   });
   const fetched = view.kind === "wind" ? requested || payload.fromDb === false : requested;
+  // --code 单只刷新：接口返回的是合并后的全量视图（页面要刷新整张表，refreshed.code 标明刷新的那只），
+  // 命令行只留这一只；汇总行统计的是全部持仓，也不打印
+  let shown: SnapshotResponse = payload;
+  if (code !== undefined) {
+    const { summary, ...rest } = payload;
+    shown = { ...rest, items: (Array.isArray(payload.items) ? payload.items : []).filter((i) => i?.code === code) };
+  }
   if (ctx.json) {
-    printJson(payload);
+    printJson(shown);
     return snapshotExitCode(payload, fetched);
   }
-  printSnapshotMeta(payload, view);
+  printSnapshotMeta(shown, view);
   // 未配置 Key 的响应没有可展示的数据：只给提示，不逐条打印「无数据」
   if (payload.configMissing) return snapshotExitCode(payload, fetched);
-  const line = summary ? summary(payload) : null;
+  const line = code === undefined && summary ? summary(payload) : null;
   if (line) outLine(line);
-  printSnapshotItems(payload, view);
+  printSnapshotItems(shown, view, code !== undefined ? { emptyText: `（接口未返回 ${code} 的数据）` } : {});
   return snapshotExitCode(payload, fetched);
 }
 
@@ -266,6 +304,7 @@ const WIND_CATEGORIES: WindCategory[] = [
 const WIND_OPTIONS: OptionSpec[] = [
   { name: "date", type: "string", desc: "读该日的本地快照（不联网）" },
   { name: "code", type: "string", desc: "只实时抓取这一只并合并落库（证券代码或持仓名称）" },
+  { name: "codeoffline", type: "string", desc: "只读本地快照（不联网）：数据库里这一只最近日期的数据（证券代码或持仓名称）" },
   { name: "refresh", type: "boolean", desc: "实时抓取全部持仓并落库（调用万得 MCP，消耗积分）" },
 ];
 
