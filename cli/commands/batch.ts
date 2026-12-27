@@ -3,7 +3,7 @@ import type { CliContext, CommandSpec, ParsedCommand } from "../types.js";
 import type { BatchAppResult, BatchGroup, BatchJob, BatchStatus } from "../../src/types.js";
 import { callApi } from "../lib/api.js";
 import { UsageError } from "../lib/errors.js";
-import { dim, fail, green, info, outLine, printJson, printTable, red, warn, yellow } from "../lib/output.js";
+import { dim, fail, green, outLine, printJson, printTable, progress, red, warn, yellow } from "../lib/output.js";
 
 type BatchState = BatchAppResult["state"];
 
@@ -100,7 +100,7 @@ function exitCodeOf(job: BatchJob | null): number {
 }
 
 async function runGroup(group: BatchGroup, ctx: CliContext): Promise<number> {
-  if (group !== "free") info("即将实时抓取（调用万得 MCP、消耗积分）…");
+  if (group !== "free") progress("即将实时抓取（调用万得 MCP、消耗积分）…");
 
   let status = await callApi<BatchStatus>(ctx, "POST", "/api/batch/refresh", { body: { group } });
   const onProgress = ctx.json ? (): void => {} : makeProgress();

@@ -3,7 +3,7 @@
 import type { CliContext, CommandSpec, OptionSpec, ParsedCommand, PositionalSpec } from "../types.js";
 import { callApi } from "../lib/api.js";
 import { UsageError } from "../lib/errors.js";
-import { bold, dim, heading, info, outLine, printJson, warn, yellow } from "../lib/output.js";
+import { dim, heading, info, outLine, printJson, progress, subHeading, warn, yellow } from "../lib/output.js";
 import { printBlock } from "../lib/render.js";
 import { resolveHolding } from "../lib/resolve.js";
 import {
@@ -95,10 +95,10 @@ async function runSnapshot({ ctx, flags, path, view, summary }: RunSnapshotArgs)
   const code = flags.codeInput !== undefined ? (await resolveHolding(ctx, flags.codeInput)).code : undefined;
   const requested = flags.refresh || code !== undefined;
   if (view.kind === "westock") {
-    if (requested) info("正在实时抓取，请稍候…");
+    if (requested) progress("正在实时抓取，请稍候…");
   } else if (!flags.date) {
     // Wind 页在没有 --date 时即使未传 --refresh / --code 也可能因库内无数据而实时抓取
-    info(
+    progress(
       requested
         ? "正在实时抓取（调用万得 MCP、消耗积分），受 QPS 限流可能需要一两分钟…"
         : "正在读取，库内无数据时将实时抓取（调用万得 MCP）…"
@@ -192,7 +192,7 @@ export const newsCmd: CommandSpec = westockCommand({
     path: "/api/news/detail",
     optionDesc: "查看新闻正文，ID 见 news 输出里的 id 字段",
     render: (d) => {
-      outLine(bold(d.title ?? ""));
+      subHeading(d.title ?? "");
       outLine(`时间 ${d.time ?? ""}   来源 ${d.src ?? ""}`);
       outLine();
       outLine(d.content ?? "");
@@ -239,7 +239,7 @@ export const reportsCmd: CommandSpec = westockCommand({
     path: "/api/reports/detail",
     optionDesc: "查看研报正文，ID 见 reports 输出里的 id 字段",
     render: (d) => {
-      outLine(bold(d.title ?? ""));
+      subHeading(d.title ?? "");
       outLine(`机构 ${d.org ?? ""}   日期 ${d.date ?? ""} ${d.publish_time ?? ""}`);
       outLine();
       outLine(d.content ?? "");
@@ -364,7 +364,7 @@ function printSummaryItems(p: SummaryResponse): void {
     heading(`${item.name}（${item.code}）`);
     for (const s of item.sections ?? []) {
       const when = s.date ? `快照日期 ${s.date}` : p.offline ? "库内无快照" : "无快照";
-      outLine(bold(`${s.label.replace(/^Wind/, "")} · ${when}`));
+      subHeading(`${s.label.replace(/^Wind/, "")} · ${when}`);
       if (s.unsupported) {
         outLine(dim("非股票持仓，该功能仅支持股票"));
         outLine();
@@ -399,7 +399,7 @@ async function runWindSummary({ ctx, flags }: { ctx: CliContext; flags: Snapshot
   const code = single !== undefined ? (await resolveHolding(ctx, single)).code : undefined;
   const requested = flags.refresh || flags.codeInput !== undefined;
   if (!flags.date && !offline) {
-    info(
+    progress(
       requested
         ? "正在逐个类别实时抓取（调用万得 MCP、消耗积分）：五个类别串行执行、受 QPS 限流，可能需要一两分钟…"
         : "正在读取，库内无数据的类别将实时抓取（调用万得 MCP）…"

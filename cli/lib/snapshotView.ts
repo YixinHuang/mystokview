@@ -1,7 +1,7 @@
 /** 快照页的通用展示：15 个研究数据页（六个 westock 快照页 + 九个 Wind 路由）的响应字段同构，
  * 这里统一打印页头标注（快照日期、来源、历史数据提示）与逐持仓数据块，各页命令只需登记取哪块数据。
  * 提示文案沿用页面页头（components/snapshot 的 SnapshotStatus 与 Wind 页面的历史提示），把「点击刷新按钮」换成 --refresh */
-import { dim, heading, info, outLine, warn, yellow } from "./output.js";
+import { dim, heading, info, outLine, progress, warn, yellow } from "./output.js";
 import { printBlock } from "./render.js";
 import { UsageError } from "./errors.js";
 
@@ -63,7 +63,7 @@ export function printSnapshotMeta(p: SnapshotPayload, view: SnapshotView, opts: 
   }
   const dates = p.availableDates ?? [];
   if (dates.length > 1) {
-    info(`库内可用日期共 ${dates.length} 个，最近：${dates.slice(0, 5).join("、")}（用 --date 指定）`);
+    progress(`库内可用日期共 ${dates.length} 个，最近：${dates.slice(0, 5).join("、")}（用 --date 指定）`);
   }
 
   // 单只刷新没拿到当日数据：响应是最近日期的快照视图，不明说的话看起来像刷新成功（未授权时由下面的授权提示说明）

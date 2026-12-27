@@ -5,12 +5,17 @@ import { parseArgs } from "node:util";
 import { COMMANDS } from "./commands/index.js";
 import { readCliVersion, resolveTarget } from "./lib/config.js";
 import { CliError, UsageError } from "./lib/errors.js";
-import { bold, dim, fail, outLine, padCell, printJson, setColor } from "./lib/output.js";
+import { bold, dim, fail, inMarkdownMode, outLine, padCell, printJson, progress, setColor, setMarkdownMode, writeMarkdownFile } from "./lib/output.js";
 import type { CliContext, CommandSpec, OptionSpec } from "./types.js";
 
 /** 每个命令都接受的选项。util.parseArgs 不会自动识别 `--no-xxx` 取反，取反形式要单独声明 */
 const GLOBAL_OPTIONS: OptionSpec[] = [
   { name: "json", type: "boolean", desc: "按接口响应原样输出 JSON（数据写 stdout，提示写 stderr）" },
+  {
+    name: "mdfile",
+    type: "string",
+    desc: "把命令输出存成 Markdown 文件（参数为文件路径，按当前目录解析，目录不存在时自动创建、同名覆盖）；不能与 --json 同时使用",
+  },
   { name: "url", type: "string", desc: "服务地址，如 http://127.0.0.1:3001；缺省取项目根 .env 的 PORT（默认 3001）" },
   { name: "color", type: "boolean", desc: "着色（缺省开启；非终端输出或设置 NO_COLOR 时自动关闭）" },
   { name: "no-color", type: "boolean", desc: "关闭着色" },
@@ -87,16 +92,29 @@ function printTopHelp(): void {
   outLine("执行 mystokview <命令> --help 查看单个命令的用法。服务未运行时命令会自动在后台拉起（--no-autostart 关闭）。");
 }
 
-/** 命令是第一个不以 - 开头、且不是 --url 取值的位置参数（全局选项写在命令前后均可）；返回它在 argv 里的下标 */
+/** 命令是第一个不以 - 开头、且不是带值选项（--url / --mdfile）的取值的位置参数（全局选项写在命令前后均可）；返回它在 argv 里的下标 */
 function commandIndex(argv: string[]): number {
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === "--url") {
+    if (argv[i] === "--url" || argv[i] === "--mdfile") {
       i++;
       continue;
     }
     if (!argv[i].startsWith("-")) return i;
   }
   return -1;
+}
+
+/** --mdfile 文件头里的命令行：原样去掉 --mdfile 及其取值 */
+function commandText(argv: string[]): string {
+  const parts: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--mdfile") {
+      i++;
+      continue;
+    }
+    if (!argv[i].startsWith("--mdfile=")) parts.push(argv[i]);
+  }
+  return `mystokview ${parts.join(" ")}`.trim();
 }
 
 function parseOptions(specs: OptionSpec[]): Record<string, any> {
@@ -170,18 +188,38 @@ async function main(argv: string[]): Promise<number> {
 
   const target = resolveTarget(values.url);
   const json = values.json === true;
-  const colorOn = values["no-color"] !== true && !!process.stdout.isTTY && !process.env.NO_COLOR && !json;
+  const mdFile = typeof values.mdfile === "string" ? values.mdfile.trim() : undefined;
+  if (mdFile !== undefined) {
+    if (json) throw new UsageError("--mdfile 不能与 --json 同时使用", "要 JSON 就去掉 --mdfile，直接重定向 stdout");
+    if (!mdFile) throw new UsageError("--mdfile 需要提供文件路径", "示例：mystokview holdings --mdfile data/md/holdings20261227.md");
+  }
+  const colorOn = values["no-color"] !== true && !!process.stdout.isTTY && !process.env.NO_COLOR && !json && mdFile === undefined;
   const ctx: CliContext = {
     json,
     color: colorOn,
+    mdFile,
     baseUrl: target.baseUrl,
     explicitUrl: target.explicitUrl,
     autostart: values["no-autostart"] !== true && !target.explicitUrl,
     signal: controller.signal,
   };
   setColor(ctx.color);
+  // --mdfile：输出层改为汇集 Markdown，命令正常返回后（含业务失败的退出码）落盘；抛错或中断时不生成文件
+  setMarkdownMode(mdFile !== undefined);
 
-  return (await spec.run({ positionals, values }, ctx)) ?? 0;
+  const code = (await spec.run({ positionals, values }, ctx)) ?? 0;
+  if (mdFile !== undefined) {
+    let lines: number;
+    try {
+      lines = writeMarkdownFile(mdFile, { command: commandText(argv), code });
+    } catch (e: any) {
+      setMarkdownMode(false);
+      throw new CliError(`无法写入 Markdown 文件 ${mdFile}：${e?.message ?? e}`, "请检查文件路径与目录权限", 1);
+    }
+    setMarkdownMode(false);
+    progress(`已导出 Markdown：${mdFile}（${lines} 行）`);
+  }
+  return code;
 }
 
 // Ctrl-C：中断在途请求，各命令收到后尽快收尾并以 130 退出；连按两次直接退出
@@ -200,6 +238,11 @@ process.stdout.on("error", (e: NodeJS.ErrnoException) => {
 main(process.argv.slice(2))
   .then(finish)
   .catch(async (e: unknown) => {
+    // 命令抛错或被中断：--mdfile 不生成文件（可能只有半截输出）
+    if (inMarkdownMode()) {
+      setMarkdownMode(false);
+      process.stderr.write("命令未正常结束，未生成 Markdown 文件\n");
+    }
     if (e instanceof CliError) {
       fail(e.message);
       if (e.hint) process.stderr.write(`${dim(e.hint)}\n`);

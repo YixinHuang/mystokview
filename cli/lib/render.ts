@@ -1,7 +1,7 @@
 /** Markdown → 终端：把服务端复用出来的 Markdown 片段（stockAnalysisMd.ts 的表格 / 卡片规则）转成终端可读的文本。
  * 管道表格转成对齐的文本表格，标题 / 加粗转成终端加粗，其余行原样输出 */
 import { markdownBlock } from "../../server/stockAnalysisMd.js";
-import { bold, clip, outLine, table, visibleWidth, yellow } from "./output.js";
+import { bold, clip, inMarkdownMode, markdownHeadingDepth, markdownText, outLine, table, visibleWidth, yellow } from "./output.js";
 
 const BOLD_TEXT = /\*\*([^*\n]+)\*\*/g;
 
@@ -122,10 +122,20 @@ export function markdownToLines(md: string, opts: MarkdownOptions = {}): string[
 }
 
 export function printMarkdown(md: string, opts: MarkdownOptions = {}): void {
+  // --mdfile：本来就是 Markdown，原样进文件（不转终端表格、不收小数）
+  if (inMarkdownMode()) {
+    markdownText(md);
+    return;
+  }
   markdownToLines(md, opts).forEach(outLine);
 }
 
 /** 任意快照数据块 → 终端：规则与个股分析导出文件相同（动态表格 / 明细表 → 表格，长文本列表 → 卡片，其余递归） */
 export function printBlock(name: string | undefined, value: unknown): void {
+  if (inMarkdownMode()) {
+    // 数据块标题挂在缓冲里最近的标题之下：持仓名是二级 → 块三级；综合数据的小节是三级 → 块四级
+    markdownText(markdownBlock(name, value, markdownHeadingDepth()));
+    return;
+  }
   printMarkdown(markdownBlock(name, value), { compactNumbers: true });
 }

@@ -6,7 +6,7 @@ import fs from "node:fs";
 import type { CliContext } from "../types.js";
 import { LOG_FILE, ROOT, SERVICE_NAME } from "./config.js";
 import { CliError, ServerUnreachableError, UsageError } from "./errors.js";
-import { info } from "./output.js";
+import { progress } from "./output.js";
 
 export interface Health {
   ok: boolean;
@@ -96,7 +96,7 @@ async function waitUntilDown(ctx: CliContext): Promise<void> {
 export async function ensureServerRunning(ctx: CliContext): Promise<HealthProbe> {
   const up = await getHealth(ctx);
   if (up) return up;
-  info("服务未运行，正在后台启动…");
+  progress("服务未运行，正在后台启动…");
   await startServer(ctx);
   return waitUntilReady(ctx, 30_000);
 }

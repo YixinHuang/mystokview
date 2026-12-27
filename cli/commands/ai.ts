@@ -3,7 +3,7 @@ import type { CliContext, CommandSpec, ParsedCommand } from "../types.js";
 import type { AnalyzerHistoryPayload, ChatMessage } from "../../src/types.js";
 import { callApi, fetchApi } from "../lib/api.js";
 import { UsageError } from "../lib/errors.js";
-import { bold, cyan, dim, fail, green, info, outLine, printJson } from "../lib/output.js";
+import { bold, cyan, dim, fail, green, inMarkdownMode, info, outLine, printJson } from "../lib/output.js";
 import { printMarkdown } from "../lib/render.js";
 import { assertDate } from "../lib/snapshotView.js";
 import { readSseStream } from "../lib/sse.js";
@@ -46,8 +46,9 @@ async function runAssistant(
       const chunk = typeof event.text === "string" ? event.text : "";
       if (!chunk) return;
       chunks.push(chunk);
-      // 智能分析是 token 级增量（换行已含在增量里）；持仓管家是块级段落，事件间补空行（服务端拼接规则一致）
-      if (!ctx.json && !noStream) process.stdout.write(chunk + opts.textSep);
+      // 智能分析是 token 级增量（换行已含在增量里）；持仓管家是块级段落，事件间补空行（服务端拼接规则一致）。
+      // --mdfile 时不逐片输出，等完整回复后原样进文件
+      if (!ctx.json && !noStream && ctx.mdFile === undefined) process.stdout.write(chunk + opts.textSep);
       return;
     }
     if (event.type === "tool") {
@@ -59,7 +60,7 @@ async function runAssistant(
     if (event.type === "done") {
       done = true;
       // 整体输出时把回复里的 Markdown 表格排成对齐的文本表格；流式模式下增量逐片到达，只能原样输出
-      if (!ctx.json && noStream) {
+      if (!ctx.json && (noStream || ctx.mdFile !== undefined)) {
         const full = chunks.join(opts.textSep);
         if (full) printMarkdown(full);
       }
@@ -73,9 +74,9 @@ async function runAssistant(
 
   if (ctx.json) {
     if (done) printJson({ sessionId, text: chunks.join(opts.textSep), tools });
-  } else if (done && !noStream && chunks.length > 0) {
+  } else if (done && !noStream && ctx.mdFile === undefined && chunks.length > 0) {
     // 流式输出的最后一片不以换行结尾，补一个
-    process.stdout.write("\n");
+    outLine();
   }
   return errorMessage !== null ? 1 : 0;
 }
@@ -87,7 +88,10 @@ function printMessages(messages: ChatMessage[]): void {
   }
   for (const msg of messages) {
     outLine();
-    outLine(msg.role === "assistant" ? green(bold("【助手】")) : cyan(bold("【用户】")));
+    // Markdown 文件里对话内容自带标题层级，角色标签只用加粗行，不占标题级别
+    const role = msg.role === "assistant" ? "【助手】" : "【用户】";
+    if (inMarkdownMode()) outLine(`**${role}**`);
+    else outLine(msg.role === "assistant" ? green(bold(role)) : cyan(bold(role)));
     if (msg.role === "assistant") printMarkdown(msg.content);
     else outLine(msg.content);
     if (msg.tools && msg.tools.length > 0) outLine(dim(`（调用工具：${msg.tools.join("、")}）`));

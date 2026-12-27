@@ -273,6 +273,7 @@ npx codebuddy login     # 浏览器登录（推荐）
 每个命令都接受，写在命令前后均可：
 
 - `--json`：按接口响应输出 JSON。数据一律写 stdout、提示与警告一律写 stderr，可直接接 `jq`（如 `mystokview holdings --json | jq .summary`）。唯一例外：研究数据页带 `--code` 时 `items` 只保留该股票
+- `--mdfile <文件>`：把命令输出存成 Markdown 文件（所有命令通用），如 `mystokview holdings --mdfile data/md/holdings20261227.md`。路径按当前目录解析，目录不存在时自动创建，同名覆盖；文件头是命令行与导出时间（`stock` 这类输出自带文档标题的保留原标题），表格转 Markdown 表格（单元格不截断），提示与警告以引用块保留，「正在抓取」这类进度提示只显示在终端、不进文件。退出码非 0 时（接口报错、未授权等）照常落盘并在文件头标注；命令抛错、参数错误或 Ctrl-C 中断时不生成文件。不能与 `--json` 同时用（要 JSON 请重定向 stdout）
 - `--url <地址>`：指向另一个服务实例（如内网另一台机器上的 `http://192.168.1.10:3001`）；缺省 `http://127.0.0.1:<项目根 .env 的 PORT，默认 3001>`。`/api/*` 无鉴权，只应指向可信内网中的实例
 - `--no-color`：关闭着色；非终端输出（管道 / 重定向）与设置 `NO_COLOR` 时自动关闭。涨红跌绿、权重分档色与页面一致
 - `--no-autostart`：服务未运行时不自动拉起，直接报错（退出码 3）
@@ -282,7 +283,7 @@ npx codebuddy login     # 浏览器登录（推荐）
 | 退出码 | 含义 |
 |---|---|
 | `0` | 成功 |
-| `1` | 业务失败（接口报错、批量处理部分完成或失败、AI 返回错误事件） |
+| `1` | 业务失败（接口报错、批量处理部分完成或失败、AI 返回错误事件、`--mdfile` 路径无法写入） |
 | `2` | 参数错误 |
 | `3` | 服务不可达 |
 | `4` | westock 未授权（`auth` / `quote` / `search` 未授权，或研究数据页以 `--refresh` / `--code` 发起抓取时未授权；只读库不受影响） |
@@ -294,6 +295,7 @@ npx codebuddy login     # 浏览器登录（推荐）
 - 研究数据页不带参数时按交易日规则读库，库内没有可读的快照（如交易日尚未刷新）时才实时抓取；`--refresh` / `--code` 一定实时抓取（Wind 页面消耗积分），`--code` 只抓取并展示这一只；`--date` 只读该日快照、不联网；Wind 页面的 `--codeoffline` 只读该股票库内最近日期的快照，不联网，库内没有时提示改用 `--code`。
 - 命令行接受证券代码或持仓名称；名称匹配到多只时会列出候选并要求改用代码。
 - `--help` 可加在任何命令后查看用法；`mystokview --help` 列出全部命令。
+- `--mdfile <文件>` 对任何命令都可用，导出的内容就是该命令不带 `--json` 时输出到终端的内容（提示与警告也保留在文件里）；终端里仍会显示「正在抓取」等进度和最后的「已导出 Markdown」提示。
 
 ---
 
@@ -328,8 +330,8 @@ mystokview/
 │   │   ├── api.ts           HTTP 封装：超时、错误归一化、服务未运行自动拉起后重试
 │   │   ├── daemon.ts        服务探活 / 后台拉起 / 停止（systemd 或脱离终端的子进程）
 │   │   ├── config.ts        项目根、端口（.env 的 PORT）、服务地址
-│   │   ├── output.ts        表格对齐（中文宽度）、涨红跌绿等着色、stdout / stderr 分工
-│   │   ├── render.ts        Markdown → 终端（复用 stockAnalysisMd 的块级渲染）
+│   │   ├── output.ts        表格对齐（中文宽度）、涨红跌绿等着色、stdout / stderr 分工、--mdfile 的 Markdown 汇集与落盘
+│   │   ├── render.ts        Markdown → 终端（复用 stockAnalysisMd 的块级渲染；--mdfile 时原样进文件）
 │   │   ├── snapshotView.ts  15 个研究数据页的通用页头标注与逐持仓数据块
 │   │   ├── resolve.ts       证券名称 → 代码解析
 │   │   ├── sse.ts           AI 对话的 SSE 事件流读取

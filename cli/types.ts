@@ -28,6 +28,8 @@ export interface ParsedCommand {
 export interface CliContext {
   /** --json：数据按接口响应原样输出 */
   json: boolean;
+  /** --mdfile：输出按 Markdown 汇集，命令结束后写入该文件（相对路径按当前目录解析）；不着色 */
+  mdFile?: string;
   /** 是否给输出着色（已综合 --no-color / NO_COLOR / 是否终端） */
   color: boolean;
   /** 服务地址，如 http://127.0.0.1:3001 */
