@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Button, Card, Space, Tag, MessagePlugin } from "tdesign-react";
 import { RefreshIcon } from "tdesign-icons-react";
 import { RefreshStatusLine, SnapshotDatePicker, SnapshotDateTags, windRefreshState, type RefreshStatus } from "../components/snapshot";
+import DataTable, { Signed, fmtNumber } from "../components/DataTable";
 import { fmtPct } from "../utils";
 import type { WindConsensusData, WindConsensusEntry, WindConsensusPayload } from "../types";
 
@@ -13,14 +14,15 @@ function ratingClass(rating: string | null): string {
   return "flat";
 }
 
-const METRICS: Array<{ suffix: string; label: string }> = [
-  { suffix: "营业收入", label: "营业收入（百万元）" },
-  { suffix: "营业收入同比增长率(%)", label: "营收同比" },
-  { suffix: "归母净利润", label: "归母净利润（百万元）" },
-  { suffix: "归母净利润同比增长率(%)", label: "净利同比" },
-  { suffix: "EPS", label: "EPS（元）" },
-  { suffix: "ROE(%)", label: "ROE" },
-  { suffix: "PE", label: "PE（倍）" },
+/** 一致预测表的行：万得键名后缀 → 展示名。金额类不写死单位——随标的而异（百万元 / 百万人民币 / 百万美元），从数据里取 */
+const METRICS: Array<{ suffix: string; label: string; unit?: string; signed?: boolean }> = [
+  { suffix: "营业收入", label: "营业收入" },
+  { suffix: "营业收入同比增长率(%)", label: "营收同比", unit: "%", signed: true },
+  { suffix: "归母净利润", label: "归母净利润" },
+  { suffix: "归母净利润同比增长率(%)", label: "净利同比", unit: "%", signed: true },
+  { suffix: "EPS", label: "EPS", unit: "元" },
+  { suffix: "ROE(%)", label: "ROE", unit: "%" },
+  { suffix: "PE", label: "PE", unit: "倍" },
 ];
 
 function forecastYears(fc: Record<string, string | number>): string[] {
@@ -32,34 +34,42 @@ function forecastYears(fc: Record<string, string | number>): string[] {
   return [...years].sort();
 }
 
-function forecastCell(fc: Record<string, string | number>, year: string, suffix: string): string {
-  const v = fc[`${year}年${suffix}`] ?? fc[`${year}年预测${suffix}`];
-  return v === undefined ? "--" : String(v);
+function forecastCell(fc: Record<string, string | number>, year: string, suffix: string): string | number {
+  return fc[`${year}年${suffix}`] ?? fc[`${year}年预测${suffix}`] ?? "";
 }
 
+/** 数值加千分位；金额字符串形如「172054.17 百万元」，拆成数值与单位（按字符串处理，不经浮点，保留原有小数位） */
+function splitAmount(v: string | number): { num: string; unit: string } {
+  if (typeof v === "number") return { num: fmtNumber(v), unit: "" };
+  const m = v.trim().match(/^([+-]?\d[\d,]*(?:\.\d+)?)(?:\s*(.+))?$/);
+  if (!m) return { num: v, unit: "" };
+  const [int, frac] = m[1].split(".");
+  return { num: int.replace(/\B(?=(\d{3})+(?!\d))/g, ",") + (frac ? `.${frac}` : ""), unit: m[2] ?? "" };
+}
+
+/** 一致预测表：行 = 指标，列 = 各年度。键名带「预测」的年度为预测值，其余为实际值（如已披露年报的年度） */
 function ForecastTable({ fc }: { fc: Record<string, string | number> }) {
   const years = forecastYears(fc);
+  const yearLabel = (y: string) => `${y}年${Object.keys(fc).some((k) => k.startsWith(`${y}年预测`)) ? "预测" : "实际"}`;
+  const rows = METRICS.map((m) => {
+    const cells = years.map((y) => forecastCell(fc, y, m.suffix));
+    const amounts = cells.map(splitAmount);
+    // 金额单位取各年度共有的那个放到行名里；各年度单位不一致时保留原值（自带单位）
+    const unitsDiffer = !amounts.every((a) => a.unit === amounts[0].unit);
+    const unit = m.unit ?? (unitsDiffer ? "" : amounts[0].unit);
+    return {
+      label: `${m.label}${unit ? `（${unit}）` : ""}`,
+      cells: unitsDiffer ? cells.map(String) : amounts.map((a) => a.num),
+      signed: Boolean(m.signed),
+    };
+  });
   return (
-    <table style={{ fontSize: 12, borderCollapse: "collapse", width: "100%" }}>
-      <thead>
-        <tr>
-          <th style={{ textAlign: "left", fontWeight: 500, color: "var(--td-text-color-secondary)", padding: "4px 8px 4px 0" }}>一致预测</th>
-          {years.map((y) => (
-            <th key={y} style={{ fontWeight: 500, color: "var(--td-text-color-secondary)", padding: 4 }}>{y}</th>
-          ))}
-        </tr>
-      </thead>
-      <tbody>
-        {METRICS.map((m) => (
-          <tr key={m.suffix}>
-            <td style={{ color: "var(--td-text-color-secondary)", padding: "3px 8px 3px 0" }}>{m.label}</td>
-            {years.map((y) => (
-              <td key={y} style={{ textAlign: "center", padding: 4 }}>{forecastCell(fc, y, m.suffix)}</td>
-            ))}
-          </tr>
-        ))}
-      </tbody>
-    </table>
+    <DataTable
+      columns={["指标", ...years.map(yearLabel)]}
+      rows={rows.map((r) => [r.label, ...r.cells])}
+      firstColStrong
+      renderCell={(c, v, ri) => (c !== "指标" && rows[ri].signed ? <Signed v={v} /> : null)}
+    />
   );
 }
 
@@ -143,6 +153,7 @@ function ConsensusRow({
           </div>
           {c.forecast && Object.keys(c.forecast).length > 0 && (
             <div style={{ margin: "8px 0" }}>
+              <div style={{ marginBottom: 4, fontWeight: 500 }}>一致预测</div>
               <ForecastTable fc={c.forecast} />
             </div>
           )}

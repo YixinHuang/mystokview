@@ -366,6 +366,10 @@ mystokview/
 │   │   ├── AuthBanner.tsx           westock 授权提示横幅
 │   │   ├── MarginSection.tsx        融资融券数据行（资金流向 / 大宗交易共用）
 │   │   ├── JsonView.tsx             异构 JSON 递归渲染器
+│   │   ├── DataTable.tsx            通用数据表格（Wind 公司画像 / 一致预期 / 估值共用）
+│   │   ├── DataBlocks.tsx           研究数据页共用小块（分区标题、stat 卡片、键值网格、对象转置）
+│   │   ├── WindValuationView.tsx    Wind 估值专用渲染（当前估值概览 + 估值趋势 / 可比公司 / 相对估值分析页签）
+│   │   ├── WindTechnicalView.tsx    Wind 技术分析专用渲染（区间涨跌幅 / 关键价位概览 + 四类指标页签）
 │   │   ├── MarkdownView.tsx         Markdown 渲染器（持仓管家 / 智能分析 / Wind 公司动态共用，禁用外链图片）
 │   │   ├── SnapshotDataView.tsx     个股分析快照通用渲染器
 │   │   ├── WindProfileView.tsx      Wind 公司画像专用渲染（概览卡片 + 四大类页签，明细表 / 主营构成 / 大股东等按形态排版）
