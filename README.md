@@ -368,6 +368,7 @@ mystokview/
 │   │   ├── JsonView.tsx             异构 JSON 递归渲染器
 │   │   ├── MarkdownView.tsx         Markdown 渲染器（持仓管家 / 智能分析 / Wind 公司动态共用，禁用外链图片）
 │   │   ├── SnapshotDataView.tsx     个股分析快照通用渲染器
+│   │   ├── WindProfileView.tsx      Wind 公司画像专用渲染（概览卡片 + 四大类页签，明细表 / 主营构成 / 大股东等按形态排版）
 │   │   ├── WindToolPage.tsx         Wind 通用工具页骨架（估值 / 动态 / 技术 / 画像共用）
 │   │   └── snapshot.tsx             历史快照日期选择器、抽稀标签与刷新状态行
 │   └── types.ts / utils.ts / App.tsx / main.tsx / globals.css
