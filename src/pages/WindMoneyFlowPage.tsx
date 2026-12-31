@@ -2,63 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Button, Card, Space, Tag, MessagePlugin } from "tdesign-react";
 import { RefreshIcon } from "tdesign-icons-react";
 import { SnapshotDatePicker, SnapshotDateTags, SnapshotStatus, SnapshotEmptyNotice, windRefreshState, type RefreshStatus } from "../components/snapshot";
+import WindMoneyFlowView from "../components/WindMoneyFlowView";
 import type { WindMoneyFlowEntry, WindMoneyFlowPayload } from "../types";
-
-/** 分块渲染顺序：用户关注的三个板块置前 */
-const SECTION_ORDER = ["主力资金", "融资融券", "陆股通", "成交活跃度", "基金机构持仓", "十大流通股东变化"];
-
-/** 通用分块表格（字段为表头，最近5日为行） */
-function BlockTable({ fields, rows }: { fields: string[]; rows: any[][] }) {
-  return (
-    <table style={{ fontSize: 12, borderCollapse: "collapse", width: "100%" }}>
-      <thead>
-        <tr>
-          {fields.map((f, i) => (
-            <th key={i} style={{ fontWeight: 500, color: "var(--td-text-color-secondary)", padding: "4px 10px 4px 0", textAlign: "left" }}>
-              {f}
-            </th>
-          ))}
-        </tr>
-      </thead>
-      <tbody>
-        {rows.map((row, ri) => (
-          <tr key={ri}>
-            {row.map((v, ci) => (
-              <td key={ci} style={{ padding: "3px 10px 3px 0" }}>{v === null || v === undefined ? "--" : String(v)}</td>
-            ))}
-          </tr>
-        ))}
-      </tbody>
-    </table>
-  );
-}
-
-/** 陆股通等扁平键值块 */
-function KvBlock({ block }: { block: Record<string, any> }) {
-  return (
-    <div style={{ fontSize: 12, color: "var(--td-text-color-secondary)", lineHeight: 1.9 }}>
-      {Object.entries(block).map(([k, v]) => (
-        <div key={k}>
-          {k}：<span style={{ color: "var(--td-text-color-primary)" }}>{String(v)}</span>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-function SectionBlock({ name, block }: { name: string; block: Record<string, any> }) {
-  const isTable = Array.isArray(block["字段"]) && Array.isArray(block["最近5日"]);
-  return (
-    <div style={{ marginTop: 8 }}>
-      <div style={{ fontWeight: 500, marginBottom: 4 }}>{name}</div>
-      {isTable ? (
-        <BlockTable fields={block["字段"]} rows={block["最近5日"]} />
-      ) : (
-        <KvBlock block={block} />
-      )}
-    </div>
-  );
-}
 
 function MoneyFlowRow({
   entry,
@@ -75,11 +20,6 @@ function MoneyFlowRow({
       <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
         <span style={{ fontWeight: 600 }}>{entry.name}</span>
         <Tag size="small" variant="outline">{entry.code}</Tag>
-        {m && (
-          <span style={{ fontSize: 12, color: "var(--td-text-color-secondary)" }}>
-            交易日期 {m.trade_date} {m.trade_time && `· ${m.trade_time}`}
-          </span>
-        )}
         <Button
           size="small"
           variant="outline"
@@ -97,15 +37,7 @@ function MoneyFlowRow({
               最近抓取失败：{entry.error}
             </div>
           )}
-          {Object.entries(m.sections)
-            .sort(([a], [b]) => {
-              const ia = SECTION_ORDER.indexOf(a);
-              const ib = SECTION_ORDER.indexOf(b);
-              return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
-            })
-            .map(([name, block]) => (
-              <SectionBlock key={name} name={name} block={block} />
-            ))}
+          <WindMoneyFlowView data={m} />
         </div>
       ) : (
         <div style={{ fontSize: 13, color: "var(--td-text-color-secondary)" }}>
