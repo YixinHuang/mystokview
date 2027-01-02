@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Alert, Button, Card, DatePicker, MessagePlugin, Select, Tabs, Tag } from "tdesign-react";
+import { DownloadIcon } from "tdesign-icons-react";
 import {
   RefreshStatusLine,
   SnapshotDatePicker,
@@ -11,6 +12,7 @@ import {
 import DataTable, { SECONDARY } from "../components/DataTable";
 import type {
   WindCalendarKind,
+  WindCalendarExportResult,
   WindCalendarPayload,
   WindFinancialEvent,
   WindIndicatorRelease,
@@ -234,7 +236,8 @@ function PanelHint({
 
 /** Wind 日历：经济指标发布日历（/api/wind-calendar/releases）与财经大事日历（/api/wind-calendar/events）。
  * 两条路由行为相同、数据不同：加载读库（最近日期优先），点按钮按起止日期实时抓取（计费）并合并进当日快照。
- * 两个页签各自请求、各自 loading、各自一组表头筛选，实时抓取只影响对应类别。 */
+ * 两个页签各自请求、各自 loading、各自一组表头筛选，实时抓取只影响对应类别。
+ * 「导出数据」只读库里最近日期的快照，按类别 × 地区写成 4 个 Markdown 文件（data/md/）。 */
 export default function WindCalendarPage() {
   const [releases, setReleases] = useState<WindCalendarPayload<WindIndicatorRelease> | null>(null);
   const [events, setEvents] = useState<WindCalendarPayload<WindFinancialEvent> | null>(null);
@@ -244,6 +247,7 @@ export default function WindCalendarPage() {
   const [startDate, setStartDate] = useState(() => localDate(new Date()));
   const [endDate, setEndDate] = useState(() => shiftDate(localDate(new Date()), 6));
   const [lastRefresh, setLastRefresh] = useState("");
+  const [exporting, setExporting] = useState(false);
   const [refreshStatus, setRefreshStatus] = useState<RefreshStatus>("ok");
   const [tab, setTab] = useState<WindCalendarKind>("releases");
   const [releaseFilter, setReleaseFilter] = useState<CalendarFilter>(DEFAULT_FILTER);
@@ -375,6 +379,28 @@ export default function WindCalendarPage() {
     [load]
   );
 
+  /** 导出 Wind日历为 Markdown：后端只读本地库里最近日期的快照，按类别 × 地区写成 4 个文件到 data/md/ */
+  const exportMd = useCallback(async () => {
+    setExporting(true);
+    try {
+      const r = await fetch("/api/wind-calendar/export", { method: "POST" });
+      const j: WindCalendarExportResult = await r.json();
+      if (!r.ok) throw new Error((j as any).error ?? "请求失败");
+      if (!mounted.current) return;
+      const filled = j.files.filter((f) => !f.noData);
+      if (filled.length > 0) {
+        MessagePlugin.success(`已导出 ${filled.map((f) => `${f.title} ${f.count} 条`).join("、")} 到 data/md/`);
+      }
+      for (const f of j.files) {
+        if (f.noData) MessagePlugin.warning(`当前查询时段无${f.title}数据，导出文件内容为空`);
+      }
+    } catch (e: any) {
+      if (mounted.current) MessagePlugin.error(`导出数据失败：${e.message}`);
+    } finally {
+      if (mounted.current) setExporting(false);
+    }
+  }, []);
+
   const sortedReleases = useMemo(() => {
     const list = [...(releases?.items ?? [])];
     return list.sort((a, b) => {
@@ -433,7 +459,12 @@ export default function WindCalendarPage() {
             <RefreshStatusLine status={refreshStatus} lastRefresh={lastRefresh} />
           )}
         </div>
-        <SnapshotDatePicker value={selectedDate} onChange={pickDate} />
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <Button variant="outline" icon={<DownloadIcon />} loading={exporting} onClick={() => void exportMd()}>
+            导出数据
+          </Button>
+          <SnapshotDatePicker value={selectedDate} onChange={pickDate} />
+        </div>
       </div>
 
       <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", marginBottom: 8 }}>

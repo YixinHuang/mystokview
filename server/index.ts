@@ -46,7 +46,8 @@ import { readProviderState, redactProviderState, selectProvider, getProviderForT
 import { stockAnalysisMarkdown, type StockAnalysisSection, type StockAnalysisPayload } from "./stockAnalysisMd.js";
 import { holdingsMarkdown } from "./holdingsMd.js";
 import { batchStatus, callRoute, registerBatchGroups, startBatch, type BatchApp, type BatchGroup, type BatchGroupDef, type BatchRefreshOutcome } from "./batch.js";
-import { WIND_CALENDAR_COUNTRIES, WIND_CALENDAR_IMPORTANCE, WIND_CALENDAR_LABEL, WIND_CALENDAR_MAX_DAYS, addDays, inclusiveDays, isValidDate, type WindCalendarKind, type WindCalendarQuery } from "./windCalendar.js";
+import { WIND_CALENDAR_COUNTRIES, WIND_CALENDAR_IMPORTANCE, WIND_CALENDAR_LABEL, WIND_CALENDAR_MAX_DAYS, addDays, inclusiveDays, isValidDate, type WindCalendarKind, type WindCalendarQuery, type WindFinancialEvent, type WindIndicatorRelease } from "./windCalendar.js";
+import { WIND_CALENDAR_EXPORT_LABEL, calendarExportItems, windCalendarExportMarkdown } from "./windCalendarMd.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1996,6 +1997,58 @@ function windCalendarRoute<T extends { publishDate: string }>(
 }
 windCalendarRoute("/api/wind-calendar/releases", "releases", windCalendarReleasesSnapshotRepo, fetchWindIndicatorReleases);
 windCalendarRoute("/api/wind-calendar/events", "events", windCalendarEventsSnapshotRepo, fetchWindFinancialEvents);
+
+// 导出 Wind日历为 4 个 Markdown 文件：只读本地库里最近日期的快照（不联网、不写库），按类别 × 地区各写一份到 data/md/（同名覆盖）
+app.post("/api/wind-calendar/export", (_req, res) => {
+  try {
+    const exportDate = localDate();
+    const stamp = exportDate.replace(/-/g, "");
+    const dir = path.join(__dirname, "..", "data", "md");
+    fs.mkdirSync(dir, { recursive: true });
+    const files: Array<{
+      kind: WindCalendarKind;
+      country: string;
+      title: string;
+      file: string;
+      path: string;
+      count: number;
+      snapshotDate: string | null;
+      noData: boolean;
+    }> = [];
+    for (const kind of ["releases", "events"] as WindCalendarKind[]) {
+      const repo = kind === "releases" ? windCalendarReleasesSnapshotRepo : windCalendarEventsSnapshotRepo;
+      const snap = repo.getLatest();
+      const payload = snap?.payload as { items?: Array<WindIndicatorRelease | WindFinancialEvent> } | undefined;
+      const items = Array.isArray(payload?.items) ? payload.items : [];
+      const snapshotDate = snap?.date ?? null;
+      for (const country of WIND_CALENDAR_COUNTRIES) {
+        const label = WIND_CALENDAR_EXPORT_LABEL[kind];
+        const doc = {
+          kind,
+          country,
+          exportDate,
+          snapshotDate,
+          items: calendarExportItems(items, country),
+        };
+        const file = `${country}${label}${stamp}.MD`;
+        fs.writeFileSync(path.join(dir, file), windCalendarExportMarkdown(doc), "utf8");
+        files.push({
+          kind,
+          country,
+          title: `${country}${label}`,
+          file,
+          path: `data/md/${file}`,
+          count: doc.items.length,
+          snapshotDate,
+          noData: doc.items.length === 0,
+        });
+      }
+    }
+    res.json({ exportDate, files });
+  } catch (e: any) {
+    res.status(500).json({ error: String(e?.message ?? e) });
+  }
+});
 
 // ---------- Wind 个股综合数据（CLI 的 wind summarydata）----------
 // 一致预期 / 估值 / 风险指标 / 资金流向 / 技术分析的汇总，不含新闻、公司画像、事件。每个类别直接调各自路由的处理函数

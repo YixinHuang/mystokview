@@ -391,6 +391,23 @@ export interface WindCalendarPayload<T> {
   error: string | null; // 仅 force 失败 / 未配置 Key 时非空
 }
 
+/** POST /api/wind-calendar/export 的单个导出文件 */
+export interface WindCalendarExportFile {
+  kind: WindCalendarKind;
+  country: string; // 中国 | 美国
+  title: string; // 文档标题，如「中国经济指标」
+  file: string; // 文件名，如 中国经济指标20270102.MD
+  path: string; // data/md/<文件名>
+  count: number; // 写入的记录条数
+  snapshotDate: string | null; // 取数的快照日期；库里没有该类别快照时为 null
+  noData: boolean; // 该地区没有记录，文件内容为空
+}
+
+export interface WindCalendarExportResult {
+  exportDate: string;
+  files: WindCalendarExportFile[];
+}
+
 export interface WindMoneyFlowData {
   wind_code: string;
   trade_date: string;
