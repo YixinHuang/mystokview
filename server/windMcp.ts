@@ -12,6 +12,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { RateLimiter, qpsToWindow } from "./rateLimit.js";
+import type { WindCalendarQuery, WindIndicatorRelease, WindFinancialEvent } from "./windCalendar.js";
 
 export const WIND_MCP_ENDPOINT =
   process.env.WIND_MCP_ENDPOINT || "https://mcp.wind.com.cn/vserver_financial_docs/mcp/";
@@ -23,6 +24,9 @@ export const WIND_STOCK_RESEARCH_ENDPOINT =
 /** 股票数据服务（get_risk_metrics 等） */
 export const WIND_STOCK_DATA_ENDPOINT =
   process.env.WIND_STOCK_DATA_ENDPOINT || "https://mcp.wind.com.cn/vserver_stock_data/mcp/";
+
+/** 宏观与行业服务（经济指标发布日历 / 财经大事日历等 EDB 工具；域名与其余三个服务不同，同一套 Key 可用） */
+export const WIND_MACRO_ENDPOINT = process.env.WIND_MACRO_ENDPOINT || "https://mcp.windalice.com/vserver_edb_data/mcp/";
 
 /** westock 代码（sh600519/sz300253/bj831399/hk00700）→ Wind 代码（600519.SH/300253.SZ/831399.BJ/00700.HK） */
 export function toWindCode(code: string): string {
@@ -809,4 +813,58 @@ export async function fetchWindBiasPsy(
     );
   }
   return result;
+}
+
+/** 日历工具返回按原始地区分组（[{ country, <listKey>: [...] }]）：拍平成记录数组，每条带上分组地区；
+ * 只保留本次查询的地区（countries），服务端多返回的分组不落库 */
+function flattenCalendarGroups(parsed: unknown, listKey: string, countries: readonly string[]): Array<{ country: string; raw: any }> {
+  if (!Array.isArray(parsed)) throw new Error("万得日历工具返回了无法识别的数据结构");
+  return parsed.flatMap((g) => {
+    const country = String((g as any)?.country ?? "");
+    const list = (g as any)?.[listKey];
+    if (!Array.isArray(list) || !countries.includes(country)) return [];
+    return list.map((raw: any) => ({ country, raw }));
+  });
+}
+
+const WIND_CALENDAR_KEY_HINT = "未找到万得 API Key：请在环境变量（可写入项目根目录 .env）中配置 WIND_API_KEY_LIST（多个 Key 以 | 分隔）或 WIND_API_KEY，或在 ~/.wind-aifinmarket/config 中配置";
+
+/** 经济指标发布日历（economic_query_indicator_releases，单次最多 7 天）：字段原样、缺省补 null。
+ * listTools 只作连接探测（不计费）：连不上时明确报错而非误报「无数据」 */
+export async function fetchWindIndicatorReleases(query: WindCalendarQuery): Promise<WindIndicatorRelease[]> {
+  if (!loadWindApiKey()) throw new Error(WIND_CALENDAR_KEY_HINT);
+  const client = new WindMCPClient(WIND_MACRO_ENDPOINT);
+  await client.listTools();
+  const parsed = await client.callTool("economic_query_indicator_releases", { ...query });
+  return flattenCalendarGroups(parsed, "ecoIndexBeanList", query.countries).map(({ country, raw }) => ({
+    country: String(raw.country ?? country),
+    dataDate: String(raw.dataDate ?? ""),
+    edbIndexCode: raw.edbIndexCode ?? null,
+    indicatorName: String(raw.indicatorName ?? ""),
+    importanceLevels: String(raw.importanceLevels ?? ""),
+    publishDate: String(raw.publishDate ?? ""),
+    publishDateTime: raw.publishDateTime ?? null,
+    present: raw.present ?? null,
+    previous: raw.previous ?? null,
+    forecast: raw.forecast ?? null,
+    frequency: raw.frequency ?? null,
+    source: raw.source ?? null,
+    unit: raw.unit ?? null,
+  }));
+}
+
+/** 财经大事日历（economic_query_financial_events，单次最多 31 天）：事件记录本身不带地区，取所在分组的 country */
+export async function fetchWindFinancialEvents(query: WindCalendarQuery): Promise<WindFinancialEvent[]> {
+  if (!loadWindApiKey()) throw new Error(WIND_CALENDAR_KEY_HINT);
+  const client = new WindMCPClient(WIND_MACRO_ENDPOINT);
+  await client.listTools();
+  const parsed = await client.callTool("economic_query_financial_events", { ...query });
+  return flattenCalendarGroups(parsed, "events", query.countries).map(({ country, raw }) => ({
+    country,
+    eventId: raw.eventId ?? null,
+    eventName: String(raw.eventName ?? ""),
+    importanceLevels: String(raw.importanceLevels ?? ""),
+    publishDate: String(raw.publishDate ?? ""),
+    publishDateTime: raw.publishDateTime ?? null,
+  }));
 }

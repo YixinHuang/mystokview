@@ -37,7 +37,7 @@ function fmtLocalDate(d: Date): string {
 }
 
 /** 日期字符串加减天数（按本地时间，避免 UTC 解析把日期挤偏） */
-function shiftDate(date: string, days: number): string {
+export function shiftDate(date: string, days: number): string {
   const [y, m, d] = date.split("-").map(Number);
   return fmtLocalDate(new Date(y, m - 1, d + days));
 }

@@ -4,6 +4,8 @@ import path from "path";
 import fs from "fs";
 import { fileURLToPath } from "url";
 import { shanghaiDate } from "./tz.js";
+import { mergeCalendarSnapshot, releaseKey, eventKey, type WindCalendarSnapshot, type WindIndicatorRelease, type WindFinancialEvent } from "./windCalendar.js";
+import { WIND_CALENDAR_SEED_DATE, WIND_CALENDAR_RELEASES_SEED, WIND_CALENDAR_EVENTS_SEED } from "./windCalendarSeed.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -134,6 +136,18 @@ CREATE TABLE IF NOT EXISTS wind_profile_snapshots (
   created_at TEXT DEFAULT (datetime('now', 'localtime')),
   PRIMARY KEY (code, date)
 );
+
+CREATE TABLE IF NOT EXISTS wind_calendar_releases_snapshots (
+  date TEXT PRIMARY KEY,             -- 快照日期（抓取当日）YYYY-MM-DD，整页一份
+  payload TEXT NOT NULL,             -- JSON: WindCalendarSnapshot<WindIndicatorRelease>（{ query, items }）
+  created_at TEXT DEFAULT (datetime('now', 'localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS wind_calendar_events_snapshots (
+  date TEXT PRIMARY KEY,
+  payload TEXT NOT NULL,             -- JSON: WindCalendarSnapshot<WindFinancialEvent>
+  created_at TEXT DEFAULT (datetime('now', 'localtime'))
+);
 `);
 
 // Wind 研究类快照独立库：与持仓主库 portfolio.db 分离
@@ -247,6 +261,19 @@ export function seedIfEmpty() {
   });
   tx(SEED_HOLDINGS);
   console.log(`[db] seeded ${SEED_HOLDINGS.length} holdings`);
+}
+
+/** Wind日历初始数据：按快照日期 INSERT OR IGNORE，库里已有该日快照不覆盖 */
+export function seedWindCalendar() {
+  const ins = (table: string) => db.prepare(`INSERT OR IGNORE INTO ${table} (date, payload) VALUES (?, ?)`);
+  let seeded = 0;
+  db.transaction(() => {
+    seeded += ins("wind_calendar_releases_snapshots").run(WIND_CALENDAR_SEED_DATE, JSON.stringify(WIND_CALENDAR_RELEASES_SEED)).changes;
+    seeded += ins("wind_calendar_events_snapshots").run(WIND_CALENDAR_SEED_DATE, JSON.stringify(WIND_CALENDAR_EVENTS_SEED)).changes;
+  })();
+  if (seeded > 0) {
+    console.log(`[db] seeded Wind日历 ${WIND_CALENDAR_SEED_DATE} 快照（经济指标 ${WIND_CALENDAR_RELEASES_SEED.items.length} 条、财经大事 ${WIND_CALENDAR_EVENTS_SEED.items.length} 条）`);
+  }
 }
 
 export const holdingRepo = {
@@ -386,6 +413,21 @@ export const chatRepo = {
 
 type SnapshotRow = { date: string; payload: string };
 
+/** 合并写：新 payload 的 null / 空数组字段保留旧值（限流等导致的残缺抓取不会覆盖完整快照）；
+ * 传了 mergePayload 时以其结果为准（各功能的自定义合并） */
+function mergeSnapshotFields(prev: any, payload: any, mergePayload?: (prev: any, next: any) => any): any {
+  if (!prev || typeof prev !== "object" || !payload || typeof payload !== "object") return payload;
+  const merged: Record<string, unknown> = { ...prev, ...(payload as Record<string, unknown>) };
+  for (const k of Object.keys(merged)) {
+    const v = (payload as Record<string, unknown>)[k];
+    const old = (prev as Record<string, unknown>)[k];
+    const empty = v === null || v === undefined || (Array.isArray(v) && v.length === 0);
+    const oldFilled = old !== null && old !== undefined && !(Array.isArray(old) && old.length === 0);
+    if (empty && oldFilled) merged[k] = old;
+  }
+  return mergePayload ? mergePayload(prev, merged) : merged;
+}
+
 /** 按（代码, 日期）合并写 JSON 快照的通用仓库工厂，各功能一张表；conn 指定目标库（默认主库 portfolio.db） */
 function makeSnapshotRepo(
   table: string,
@@ -417,18 +459,7 @@ function makeSnapshotRepo(
           const existing = getStmt.get(r.code, r.date) as { payload: string } | undefined;
           if (existing) {
             try {
-              const prev = JSON.parse(existing.payload);
-              if (prev && typeof prev === "object" && payload && typeof payload === "object") {
-                const merged: Record<string, unknown> = { ...prev, ...(payload as Record<string, unknown>) };
-                for (const k of Object.keys(merged)) {
-                  const v = (payload as Record<string, unknown>)[k];
-                  const old = (prev as Record<string, unknown>)[k];
-                  const empty = v === null || v === undefined || (Array.isArray(v) && v.length === 0);
-                  const oldFilled = old !== null && old !== undefined && !(Array.isArray(old) && old.length === 0);
-                  if (empty && oldFilled) merged[k] = old;
-                }
-                payload = mergePayload ? mergePayload(prev, merged) : merged;
-              }
+              payload = mergeSnapshotFields(JSON.parse(existing.payload), payload, mergePayload);
             } catch {
               /* 旧 payload 损坏时直接覆盖 */
             }
@@ -485,6 +516,58 @@ function makeSnapshotRepo(
   };
 }
 
+type DateSnapshotRow = { date: string; payload: string };
+
+/** 按日期合并写 JSON 快照的仓库工厂（整页一份、没有代码维度：Wind日历用），合并规则同 makeSnapshotRepo，created_at 随每次写入刷新 */
+function makeDateSnapshotRepo(
+  table: string,
+  mergePayload?: (prev: any, next: any) => any,
+  conn: Database.Database = db
+) {
+  const parseRow = (row: DateSnapshotRow | undefined) => {
+    if (!row) return null;
+    try {
+      return { date: row.date, payload: JSON.parse(row.payload) as unknown };
+    } catch {
+      return null; // 损坏行视作无快照
+    }
+  };
+  return {
+    upsert(date: string, payload: unknown) {
+      const getStmt = conn.prepare(`SELECT payload FROM ${table} WHERE date = ?`);
+      const stmt = conn.prepare(`
+        INSERT INTO ${table} (date, payload) VALUES (@date, @payload)
+        ON CONFLICT(date) DO UPDATE SET
+          payload = excluded.payload,
+          created_at = excluded.created_at
+      `);
+      const existing = getStmt.get(date) as { payload: string } | undefined;
+      let next = payload;
+      if (existing) {
+        try {
+          next = mergeSnapshotFields(JSON.parse(existing.payload), payload, mergePayload);
+        } catch {
+          /* 旧 payload 损坏时直接覆盖 */
+        }
+      }
+      stmt.run({ date, payload: JSON.stringify(next) });
+    },
+    /** 取某日期的快照 { date, payload }，无则 null */
+    getByDate(date: string) {
+      return parseRow(conn.prepare(`SELECT date, payload FROM ${table} WHERE date = ?`).get(date) as DateSnapshotRow | undefined);
+    },
+    /** 取最近日期的快照 { date, payload }，无则 null */
+    getLatest() {
+      return parseRow(conn.prepare(`SELECT date, payload FROM ${table} ORDER BY date DESC LIMIT 1`).get() as DateSnapshotRow | undefined);
+    },
+    /** 已有快照的日期列表（降序） */
+    listDates(): string[] {
+      return (conn.prepare(`SELECT DISTINCT date FROM ${table} ORDER BY date DESC`).all() as Array<{ date: string }>).map((r) => r.date);
+    },
+  };
+}
+export type DateSnapshotRepo = ReturnType<typeof makeDateSnapshotRepo>;
+
 // technical 按指标日期存，其余功能按抓取当日存
 export type SnapshotRepo = ReturnType<typeof makeSnapshotRepo>;
 
@@ -535,6 +618,14 @@ export const windTechnicalSnapshotRepo = makeSnapshotRepo("wind_technical_snapsh
   return next;
 }, windDb);
 export const windProfileSnapshotRepo = makeSnapshotRepo("wind_profile_snapshots");
+
+// Wind日历：合并写按查询窗口整体替换（见 mergeCalendarSnapshot），窗口外旧记录累积保留
+export const windCalendarReleasesSnapshotRepo = makeDateSnapshotRepo("wind_calendar_releases_snapshots", (prev, next) =>
+  mergeCalendarSnapshot(prev as WindCalendarSnapshot<WindIndicatorRelease>, next, releaseKey)
+);
+export const windCalendarEventsSnapshotRepo = makeDateSnapshotRepo("wind_calendar_events_snapshots", (prev, next) =>
+  mergeCalendarSnapshot(prev as WindCalendarSnapshot<WindFinancialEvent>, next, eventKey)
+);
 
 // ---------- A 股交易日表（trandate，winddata.db） ----------
 

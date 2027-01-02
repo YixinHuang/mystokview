@@ -66,6 +66,7 @@ export default function DataTable({
   firstColStrong,
   signed = [],
   renderCell,
+  renderHeader,
   expandedRow,
 }: {
   columns: string[];
@@ -75,6 +76,8 @@ export default function DataTable({
   signed?: string[];
   /** 自定义单元格：返回非 null 即采用 */
   renderCell?: (col: string, v: unknown, ri: number) => ReactNode | null;
+  /** 自定义表头单元格：返回非 null 即采用（如 Wind日历在「地区」「重要性」列放下拉筛选） */
+  renderHeader?: (col: string, ci: number) => ReactNode | null;
   /** 返回非 null 时在该行下方渲染一整行展开内容 */
   expandedRow?: (ri: number) => ReactNode | null;
 }) {
@@ -87,7 +90,7 @@ export default function DataTable({
           <tr>
             {columns.map((c, i) => (
               <th key={i} style={{ ...thStyle, textAlign: numeric[i] ? "right" : "left" }}>
-                {c}
+                {renderHeader?.(c, i) ?? c}
               </th>
             ))}
           </tr>

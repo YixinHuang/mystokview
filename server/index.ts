@@ -27,13 +27,17 @@ import {
   windUpdatesSnapshotRepo,
   windTechnicalSnapshotRepo,
   windProfileSnapshotRepo,
+  windCalendarReleasesSnapshotRepo,
+  windCalendarEventsSnapshotRepo,
   tradeDateRepo,
   type SnapshotRepo,
+  type DateSnapshotRepo,
   type HoldingRow,
   localDate,
+  seedWindCalendar,
 } from "./db.js";
 import { fetchQuotes, checkAuth, isWestockInstalled, searchCode, fetchNews, fetchNewsDetail, fetchTechnical, fetchConsensus, fetchReports, fetchReportDetail, fetchFundFlow, fetchBlockMargin, fetchTradeCalendar, WestockAuthError, type Quote } from "./market.js";
-import { WindMCPClient, fetchWindNews, fetchWindConsensus, fetchWindRisk, fetchWindEvents, fetchWindMoneyFlow, fetchWindToolData, fetchWindBiasPsy, isStockCode, loadWindApiKey, WIND_MCP_ENDPOINT, windKeysExhaustedNotice, resetWindKeysIfExhausted } from "./windMcp.js";
+import { WindMCPClient, fetchWindNews, fetchWindConsensus, fetchWindRisk, fetchWindEvents, fetchWindMoneyFlow, fetchWindToolData, fetchWindBiasPsy, fetchWindIndicatorReleases, fetchWindFinancialEvents, isStockCode, loadWindApiKey, WIND_MCP_ENDPOINT, windKeysExhaustedNotice, resetWindKeysIfExhausted } from "./windMcp.js";
 import type { WindToolHoldingResult } from "./windMcp.js";
 import { checkTradeDateCoverage, pickSnapshotLoadDate, shiftDate, summarizeTradeDates, summarizeTradeDays, type TradeDaySummary } from "./tradeDay.js";
 import { runHousekeeperTurn, type AgentStreamEvent } from "./agent.js";
@@ -42,6 +46,7 @@ import { readProviderState, redactProviderState, selectProvider, getProviderForT
 import { stockAnalysisMarkdown, type StockAnalysisSection, type StockAnalysisPayload } from "./stockAnalysisMd.js";
 import { holdingsMarkdown } from "./holdingsMd.js";
 import { batchStatus, callRoute, registerBatchGroups, startBatch, type BatchApp, type BatchGroup, type BatchGroupDef, type BatchRefreshOutcome } from "./batch.js";
+import { WIND_CALENDAR_COUNTRIES, WIND_CALENDAR_IMPORTANCE, WIND_CALENDAR_LABEL, WIND_CALENDAR_MAX_DAYS, addDays, inclusiveDays, isValidDate, type WindCalendarKind, type WindCalendarQuery } from "./windCalendar.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -60,6 +65,7 @@ const PACKAGE_VERSION: string = (() => {
 })();
 
 seedIfEmpty();
+seedWindCalendar();
 
 // 启动预检：检查本地交易日表覆盖范围，超出区间时提醒追加（否则将退化推断、不含法定节假日）
 const tradeDateWarn = checkTradeDateCoverage(localDate(), tradeDateRepo.range());
@@ -830,6 +836,12 @@ function windReadError(items: Array<{ error?: string | null }>): string | null {
 function wrapWindConnectError(e: any): string {
   const msg = String(e?.message ?? e);
   return msg.startsWith("万得 MCP") || msg.startsWith("已尝试当前配置的 KEY") ? msg : `万得 MCP 连接失败：${msg}`;
+}
+
+/** Wind日历抓取失败提示：底层已带中文前缀（连接 / KEY 池 / 工具返回）时直接透出 */
+function wrapWindCallError(e: any): string {
+  const msg = String(e?.message ?? e);
+  return /^(万得 MCP|已尝试当前配置|万得工具返回错误)/.test(msg) ? msg : `万得 MCP 调用失败：${msg}`;
 }
 
 // Wind 新闻：万得 MCP（get_financial_news + get_company_announcements）。
@@ -1885,6 +1897,105 @@ const windTechnicalRoute = windToolRoute("/api/wind-technical", windTechnicalSna
   },
 });
 const windProfileRoute = windToolRoute("/api/wind-profile", windProfileSnapshotRepo, "stock_get_company_profile");
+
+// ---------- Wind日历（宏观与行业 MCP：经济指标发布日历 / 财经大事日历）----------
+// 两张快照表都以快照日期为主键（整页一份），遵循「最近日期优先」三规则：无参数读库里最近日期的快照（规则 1）；
+// 库里无数据实时抓取当日并落库（规则 2）；?force=1 按页面顶部输入的起止日期实时抓取并合并进当日快照（规则 3）；?date= 读历史。
+// 地区固定中国 / 美国、重要性三级全查；单次跨度受工具限制（指标 7 天、事件 31 天），超限 400 不联网（每次 tools/call 都计费）
+function windCalendarRoute<T extends { publishDate: string }>(
+  path: string,
+  kind: WindCalendarKind,
+  repo: DateSnapshotRepo,
+  fetcher: (q: WindCalendarQuery) => Promise<T[]>
+): RequestHandler {
+  const label = WIND_CALENDAR_LABEL[kind];
+  const maxDays = WIND_CALENDAR_MAX_DAYS[kind];
+  /** 读库视图；date 为 null（库里没有任何快照）时 items 为空 */
+  const view = (date: string | null, today: string) => {
+    const snap = date ? repo.getByDate(date) : null;
+    const payload = snap?.payload as { items?: T[]; query?: WindCalendarQuery } | undefined;
+    return {
+      kind,
+      items: (payload?.items ?? []) as T[],
+      query: (payload?.query ?? null) as WindCalendarQuery | null,
+      date: snap?.date ?? date,
+      fromDb: snap !== null,
+      snapshotDate: snap?.date ?? date,
+      isHistorical: snap !== null && snap.date !== today,
+    };
+  };
+  return getRoute(path, async (req, res) => {
+    try {
+      const today = todayStr();
+      const dates = repo.listDates();
+      const base = { kind, availableDates: dates, configMissing: false };
+      // 历史回看：?date=YYYY-MM-DD（只读，不联网；该日没有快照时 items 为空）
+      const queryDate = String(req.query.date ?? "").trim();
+      if (SNAP_DATE_RE.test(queryDate)) {
+        return res.json({ ...view(queryDate, today), ...base, fromDb: true, isHistorical: true, error: null });
+      }
+      // 规则 1：最近日期优先读库（页面加载的常规路径，不发起 MCP 调用）
+      if (req.query.force !== "1" && dates.length > 0) {
+        return res.json({ ...view(dates[0], today), ...base, error: null });
+      }
+      // 规则 2 / 3：起止日期取查询参数，缺省为今日起 maxDays 天；非法或超限 400，不联网
+      const startDate = String(req.query.startDate ?? "").trim() || today;
+      const endDate = String(req.query.endDate ?? "").trim() || addDays(today, maxDays - 1);
+      const days = isValidDate(startDate) && isValidDate(endDate) ? inclusiveDays(startDate, endDate) : 0;
+      if (days < 1 || days > maxDays) {
+        return res.status(400).json({
+          error: `${label}的起止日期须为 YYYY-MM-DD、结束日期不早于起始日期，且单次最多 ${maxDays} 天（当前 ${startDate} ~ ${endDate}）`,
+        });
+      }
+      const query: WindCalendarQuery = {
+        startDate,
+        endDate,
+        countries: [...WIND_CALENDAR_COUNTRIES],
+        importanceLevels: [...WIND_CALENDAR_IMPORTANCE],
+      };
+      let configMissing = false;
+      let topError: string | null = null;
+      let items: T[] | null = null;
+      if (!loadWindApiKey()) {
+        configMissing = true;
+        topError = "未找到万得 API Key：请在环境变量（可写入项目根目录 .env）中配置 WIND_API_KEY_LIST（多个 Key 以 | 分隔）或 WIND_API_KEY，或在 ~/.wind-aifinmarket/config 中配置";
+      } else {
+        try {
+          items = await fetcher(query);
+        } catch (e: any) {
+          topError = wrapWindCallError(e);
+        }
+      }
+      // 没抓到 / 抓取失败 / 未配置 Key：不落库，返回现有视图（当日优先，其次最近日期）并提示
+      if (!items || items.length === 0) {
+        const viewDate = repo.getByDate(today) ? today : dates[0] ?? null;
+        return res.json({
+          ...view(viewDate, today),
+          ...base,
+          configMissing,
+          refreshed: { startDate, endDate, count: 0, noData: true },
+          error: windKeysExhaustedNotice() ?? topError,
+        });
+      }
+      repo.upsert(today, { query, items });
+      res.json({
+        ...view(today, today),
+        ...base,
+        // 日期列表重新取：新的一天首次抓取后，当日的日期标签要立即出现
+        availableDates: repo.listDates(),
+        fromDb: false,
+        date: null,
+        isHistorical: false,
+        refreshed: { startDate, endDate, count: items.length },
+        error: windKeysExhaustedNotice() ?? topError,
+      });
+    } catch (e: any) {
+      res.status(500).json({ error: String(e?.message ?? e) });
+    }
+  });
+}
+windCalendarRoute("/api/wind-calendar/releases", "releases", windCalendarReleasesSnapshotRepo, fetchWindIndicatorReleases);
+windCalendarRoute("/api/wind-calendar/events", "events", windCalendarEventsSnapshotRepo, fetchWindFinancialEvents);
 
 // ---------- Wind 个股综合数据（CLI 的 wind summarydata）----------
 // 一致预期 / 估值 / 风险指标 / 资金流向 / 技术分析的汇总，不含新闻、公司画像、事件。每个类别直接调各自路由的处理函数

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Layout, Menu } from "tdesign-react";
-import { WalletIcon, ChatBubbleIcon, ArticleIcon, ChartAnalyticsIcon, FlagIcon, Flag1Icon, BookIcon, MoneyIcon, CurrencyExchangeIcon, ArrowLeftRight1Icon, CloudIcon, DashboardIcon, CalendarEventIcon, ChartBarIcon, NotificationIcon, ChartLineData1Icon, UserCircleIcon, LightbulbIcon, AnalyticsIcon, TaskIcon } from "tdesign-icons-react";
+import { WalletIcon, ChatBubbleIcon, ArticleIcon, ChartAnalyticsIcon, FlagIcon, Flag1Icon, BookIcon, MoneyIcon, CurrencyExchangeIcon, ArrowLeftRight1Icon, CloudIcon, DashboardIcon, CalendarEventIcon, CalendarIcon, ChartBarIcon, NotificationIcon, ChartLineData1Icon, UserCircleIcon, LightbulbIcon, AnalyticsIcon, TaskIcon } from "tdesign-icons-react";
 import HoldingsPage from "./pages/HoldingsPage";
 import BatchPage from "./pages/BatchPage";
 import ChatPage from "./pages/ChatPage";
@@ -18,6 +18,7 @@ import WindTechnicalPage from "./pages/WindTechnicalPage";
 import WindRiskPage from "./pages/WindRiskPage";
 import WindEventsPage from "./pages/WindEventsPage";
 import WindMoneyFlowPage from "./pages/WindMoneyFlowPage";
+import WindCalendarPage from "./pages/WindCalendarPage";
 import ReportsPage from "./pages/ReportsPage";
 import FundFlowPage from "./pages/FundFlowPage";
 import BlockTradePage from "./pages/BlockTradePage";
@@ -109,6 +110,9 @@ export default function App() {
           </Menu.MenuItem>
           <Menu.MenuItem value="analyzer" icon={<LightbulbIcon />}>
             智能分析
+          </Menu.MenuItem>
+          <Menu.MenuItem value="windcalendar" icon={<CalendarIcon />}>
+            Wind日历
           </Menu.MenuItem>
         </Menu>
       </Aside>
@@ -212,6 +216,11 @@ export default function App() {
           {visited.has("analyzer") && (
             <div style={{ display: page === "analyzer" ? "block" : "none", height: "100%" }}>
               <AnalyzerPage />
+            </div>
+          )}
+          {visited.has("windcalendar") && (
+            <div style={{ display: page === "windcalendar" ? "block" : "none" }}>
+              <WindCalendarPage />
             </div>
           )}
         </Content>

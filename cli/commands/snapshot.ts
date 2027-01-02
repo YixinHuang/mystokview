@@ -15,12 +15,18 @@ import {
   type SnapshotPayload,
   type SnapshotView,
 } from "../lib/snapshotView.js";
+import {
+  assertNoCalendarOnlyOptions,
+  runWindCalendar,
+  WIND_CALENDAR_KEY,
+  WIND_CALENDAR_OPTIONS,
+} from "./windCalendar.js";
 
 type SnapshotResponse = SnapshotPayload & { summary?: Record<string, number> | null };
 
 const GROUP = "研究数据";
 
-interface SnapshotFlags {
+export interface SnapshotFlags {
   date: string | undefined;
   codeInput: string | undefined;
   /** --codeoffline（仅 Wind 页）：只读该股票库内最近日期的快照 */
@@ -308,12 +314,13 @@ const WIND_OPTIONS: OptionSpec[] = [
   { name: "code", type: "string", desc: "只实时抓取这一只并合并落库（证券代码或持仓名称）" },
   { name: "codeoffline", type: "string", desc: "只读本地快照（不联网）：数据库里这一只最近日期的数据（证券代码或持仓名称）" },
   { name: "refresh", type: "boolean", desc: "实时抓取全部持仓并落库（调用万得 MCP，消耗积分）" },
+  ...WIND_CALENDAR_OPTIONS,
 ];
 
 const WIND_POSITIONAL: PositionalSpec = {
   name: "类别",
   required: true,
-  desc: "数据类别：news 新闻 / consensus 一致预期 / valuation 估值 / profile 公司画像 / risk 风险指标 / events 事件 / moneyflow 资金流向 / updates 公司动态 / technical 技术分析 / summarydata 个股综合数据（一致预期 + 估值 + 风险指标 + 资金流向 + 技术分析）",
+  desc: "数据类别：news 新闻 / consensus 一致预期 / valuation 估值 / profile 公司画像 / risk 风险指标 / events 事件 / moneyflow 资金流向 / updates 公司动态 / technical 技术分析 / summarydata 个股综合数据（一致预期 + 估值 + 风险指标 + 资金流向 + 技术分析） / calendar 日历（经济指标发布日历 + 财经大事日历；支持 --kind / --start / --end / --country / --importance）",
 };
 
 /** Wind 个股综合数据（/api/wind-summary）：一致预期 / 估值 / 风险指标 / 资金流向 / 技术分析的汇总，不含新闻、公司画像、事件。
@@ -434,12 +441,15 @@ export const windCmd: CommandSpec = {
   run: async (cmd, ctx) => {
     const category = (cmd.positionals[0] ?? "").trim();
     const flags = readFlags(cmd.values);
+    if (category === WIND_CALENDAR_KEY) return runWindCalendar({ ctx, flags, values: cmd.values });
+    // calendar 专用选项（--kind / --start / --end / --country / --importance）只对 calendar 类别有效
+    assertNoCalendarOnlyOptions(cmd.values);
     if (category === WIND_SUMMARY_KEY) return runWindSummary({ ctx, flags });
     const def = WIND_CATEGORIES.find((c) => c.key === category);
     if (!def) {
       throw new UsageError(
         `未知类别：${category || "（空）"}`,
-        `可选类别：${WIND_CATEGORIES.map((c) => c.key).join("、")}、${WIND_SUMMARY_KEY}`
+        `可选类别：${WIND_CATEGORIES.map((c) => c.key).join("、")}、${WIND_SUMMARY_KEY}、${WIND_CALENDAR_KEY}`
       );
     }
     return runSnapshot({

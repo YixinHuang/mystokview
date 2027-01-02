@@ -342,6 +342,55 @@ export interface WindToolPayload {
   error: string | null;
 }
 
+export type WindCalendarKind = "releases" | "events";
+
+export interface WindCalendarQuery {
+  startDate: string;
+  endDate: string;
+  countries: string[];
+  importanceLevels: string[];
+}
+
+export interface WindIndicatorRelease {
+  country: string;
+  dataDate: string;
+  edbIndexCode: string | null;
+  indicatorName: string;
+  importanceLevels: string; // high | medium | low
+  publishDate: string; // YYYY-MM-DD（北京时间归属日）
+  publishDateTime: string | null; // 如 "2026-12-31T09:30:00+08:00"，待定为 null
+  present: number | null;
+  previous: number | null;
+  forecast: number | null;
+  frequency: string | null;
+  source: string | null;
+  unit: string | null;
+}
+
+export interface WindFinancialEvent {
+  country: string;
+  eventId: string | number | null;
+  eventName: string;
+  importanceLevels: string;
+  publishDate: string;
+  publishDateTime: string | null;
+}
+
+export interface WindCalendarPayload<T> {
+  kind: WindCalendarKind;
+  items: T[];
+  query: WindCalendarQuery | null; // 该快照最近一次联机查询的参数
+  date: string | null; // 读库时的快照日期；实时抓取成功时为 null
+  fromDb: boolean;
+  snapshotDate: string | null;
+  isHistorical: boolean; // 快照日期不是今天
+  availableDates: string[]; // 该表已有快照的日期（降序）
+  configMissing: boolean; // 未配置万得 Key（只有 force 路径可能为 true）
+  /** 仅本次发起了抓取时带；noData 表示没抓到 / 失败 */
+  refreshed?: { startDate: string; endDate: string; count: number; noData?: boolean } | null;
+  error: string | null; // 仅 force 失败 / 未配置 Key 时非空
+}
+
 export interface WindMoneyFlowData {
   wind_code: string;
   trade_date: string;
